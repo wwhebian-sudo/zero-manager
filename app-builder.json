@@ -1,0 +1,12 @@
+{
+  "name": "Zero Manager",
+  "package": "zero-manager",
+  "version": "1.2.3",
+  "category": "System",
+  "summary": "Beginner-friendly EN/ZH app manager, dpkg repair, storage cleaner, and device monitor for Cardputer Zero.",
+  "permissions": [
+    "sudo"
+  ],
+  "arch": "arm64",
+  "desktop_entry": "assets/applications/zero-manager.desktop"
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Zero Manager
+Name[zh_CN]=Zero 管家
+Comment=Manage apps, repair dpkg, clean storage & check status
+Comment[zh_CN]=应用管理、一键修复、空间清理与设备状态监控
+Exec=/usr/bin/zero-manager
+Icon=/usr/share/APPLaunch/share/images/zero-manager.png
+Terminal=false
+Type=Application
+Categories=System;Utility;

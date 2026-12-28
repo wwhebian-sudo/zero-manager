@@ -1,0 +1,12 @@
+build/
+*.deb
+*.o
+*.obj
+*.a
+*.exe
+/zero-manager
+/probe_device
+/test_core
+pkg/
+.DS_Store
+Thumbs.db

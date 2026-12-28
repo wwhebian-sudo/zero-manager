@@ -1,0 +1,15 @@
+# Scoped passwordless permissions for Zero Manager (Cardputer Zero)
+# Allows users in the 'sudo' group to run only Zero Manager's package
+# management and APPLaunch shortcut cleanup commands without a TTY.
+%sudo ALL=(root) NOPASSWD: /usr/bin/apt-get remove -y -- *, \
+                           /usr/bin/apt-get purge -y -- *, \
+                           /usr/bin/apt-get install -f -y, \
+                           /usr/bin/apt-get clean, \
+                           /usr/bin/apt-get autoremove -y, \
+                           /usr/bin/dpkg --configure -a, \
+                           /usr/bin/dpkg --purge -- *, \
+                           /usr/bin/dpkg --purge --force-remove-reinstreq -- *, \
+                           /usr/bin/systemctl restart systemd-timesyncd, \
+                           /usr/bin/systemctl reboot, \
+                           /usr/bin/systemctl poweroff, \
+                           /usr/bin/rm -f -- /usr/share/APPLaunch/applications/*.desktop
