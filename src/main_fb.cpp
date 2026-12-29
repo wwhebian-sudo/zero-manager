@@ -394,7 +394,7 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
     switch (vm.GetScreen()) {
         case ScreenId::Home:
             topLeft = I18n::Tr(StrKey::AppTitle);
-            topRight = "v1.3.1";
+            topRight = "v1.3.2";
             break;
         case ScreenId::Health: {
             const auto& hr = vm.GetHealthReport();
