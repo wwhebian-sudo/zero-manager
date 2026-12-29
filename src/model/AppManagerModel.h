@@ -85,6 +85,9 @@ public:
     std::vector<DebFileInfo> ScanLocalDebFiles(const std::vector<std::string>& searchDirs) const;
     bool IsProtectedPackage(const std::string& packageName, bool essentialFlag = false) const;
     static bool IsSafeUserFileToDelete(const std::string& path);
+    // Returns "/home/<user>/<appdir>" when execBinary sits inside a dedicated user app folder,
+    // or empty string if unsafe/system/generic (e.g. /usr, /home/<user>/, Downloads, .local).
+    static std::string ExtractSafeLocalAppDir(const std::string& execBinary);
 
     // App operations
     ActionResult UninstallPackage(const std::string& packageName, OutputLineCallback onLine = nullptr) const;
@@ -102,6 +105,7 @@ public:
     bool SetAppHidden(const std::string& desktopPath, bool hide) const;
     bool RemoveOrphanIcon(const std::string& desktopPath) const;
     bool DeleteUserFile(const std::string& path) const;
+    bool DeleteLocalApp(const std::string& appDir, const std::string& desktopPath) const;
 
     // Fix & Storage operations
     ActionResult RepairDpkg(OutputLineCallback onLine = nullptr) const;
