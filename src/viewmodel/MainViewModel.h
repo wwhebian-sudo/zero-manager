@@ -43,6 +43,7 @@ enum class ConfirmAction {
     PurgeApp,
     ForcePurgeBroken,
     RemoveOrphanIcon,
+    DeleteLocalApp,
     PurgeLeftoverConfigs,
     RepairDpkg,
     CleanAptCache,
@@ -56,7 +57,7 @@ enum class ConfirmAction {
 };
 
 struct AppActionItem {
-    enum class Kind { Info, ToggleHide, Uninstall, Purge };
+    enum class Kind { Info, ToggleHide, Uninstall, Purge, RemoveShortcut, DeleteLocalApp };
     Kind kind;
     std::string label;
     bool enabled = true;
