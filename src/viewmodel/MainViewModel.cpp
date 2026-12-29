@@ -638,6 +638,16 @@ bool MainViewModel::OnBack() {
     if (modal_ == ModalType::Progress) {
         return true; // Do not abort running dpkg task accidentally
     }
+    if (modal_ == ModalType::Result) {
+        modal_ = ModalType::None;
+        if (screen_ == ScreenId::Apps) RefreshApps();
+        else if (screen_ == ScreenId::Fix) RefreshFixData();
+        else if (screen_ == ScreenId::Storage) RefreshStorageData();
+        else if (screen_ == ScreenId::Startup) RefreshStartupServices();
+        else if (screen_ == ScreenId::Network) RefreshNetwork();
+        Notify();
+        return true;
+    }
     if (modal_ != ModalType::None) {
         modal_ = ModalType::None;
         Notify();
