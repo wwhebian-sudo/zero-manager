@@ -177,6 +177,20 @@ void MainViewModel::BuildAppActions(const ManagedApp& app) {
     if (app.canUninstall()) {
         appActions_.push_back({AppActionItem::Kind::Uninstall, I18n::Tr(StrKey::ActionUninstall), true});
         appActions_.push_back({AppActionItem::Kind::Purge, I18n::Tr(StrKey::ActionPurge), true});
+    } else if (!app.protectedPkg && !app.desktopPath.empty()) {
+        appActions_.push_back({
+            AppActionItem::Kind::RemoveShortcut,
+            I18n::GetLanguage() == Language::ZH ? "移除图标 (保留文件)" : "Remove Shortcut",
+            true
+        });
+        const std::string localDir = AppManagerModel::ExtractSafeLocalAppDir(app.execBinary);
+        if (!localDir.empty()) {
+            appActions_.push_back({
+                AppActionItem::Kind::DeleteLocalApp,
+                I18n::GetLanguage() == Language::ZH ? "彻底删除文件夹" : "Delete App Folder",
+                true
+            });
+        }
     }
 }
 
@@ -253,6 +267,12 @@ void MainViewModel::ExecuteConfirmedAction() {
             appModel_.RemoveOrphanIcon(desktop);
             modal_ = ModalType::None;
             RefreshFixData();
+            Notify();
+            break;
+        case ConfirmAction::DeleteLocalApp:
+            appModel_.DeleteLocalApp(pkg, desktop);
+            modal_ = ModalType::None;
+            RefreshApps();
             Notify();
             break;
         case ConfirmAction::PurgeLeftoverConfigs: {
@@ -437,6 +457,26 @@ void MainViewModel::OnEnter() {
             StartConfirm(ConfirmAction::UninstallApp, I18n::Tr(StrKey::ActionUninstall), selectedApp_.name);
         } else if (act == AppActionItem::Kind::Purge) {
             StartConfirm(ConfirmAction::PurgeApp, I18n::Tr(StrKey::ActionPurge), selectedApp_.name);
+        } else if (act == AppActionItem::Kind::RemoveShortcut) {
+            StartConfirm(
+                ConfirmAction::RemoveOrphanIcon,
+                I18n::GetLanguage() == Language::ZH ? "移除桌面图标?" : "Remove shortcut?",
+                selectedApp_.name
+            );
+        } else if (act == AppActionItem::Kind::DeleteLocalApp) {
+            const std::string localDir = AppManagerModel::ExtractSafeLocalAppDir(selectedApp_.execBinary);
+            if (!localDir.empty()) {
+                pendingTargetPkg_ = localDir;
+                pendingTargetDesktop_ = selectedApp_.desktopPath;
+                StartConfirm(
+                    ConfirmAction::DeleteLocalApp,
+                    I18n::GetLanguage() == Language::ZH ? "彻底删除文件夹与图标?" : "Delete folder & icon?",
+                    localDir
+                );
+            } else {
+                modal_ = ModalType::None;
+                Notify();
+            }
         } else {
             modal_ = ModalType::None;
             Notify();
