@@ -151,7 +151,16 @@ std::string ResolveBinaryOnPath(const std::string& execBinary) {
     if (execBinary.empty()) {
         return "";
     }
+    if (execBinary.front() == '/') {
+        return execBinary;
+    }
+    // CardputerZero APPLaunch .desktop files often use relative paths like "bin/flipper-one-remote".
     if (execBinary.find('/') != std::string::npos) {
+        std::string applaunchCandidate = std::string("/usr/share/APPLaunch/") + execBinary;
+        std::error_code ec;
+        if (fs::exists(applaunchCandidate, ec)) {
+            return applaunchCandidate;
+        }
         return execBinary;
     }
 #if defined(__unix__) || defined(__APPLE__)
@@ -245,6 +254,10 @@ std::vector<ManagedApp> AppManagerModel::ScanApps() const {
         if (!app.execBinary.empty()) {
             queryPaths.push_back(app.execBinary);
         }
+        // Fallback: also query the .desktop file itself so wrapper/symlink apps still map to their .deb package.
+        if (!app.desktopPath.empty()) {
+            queryPaths.push_back(app.desktopPath);
+        }
         apps.push_back(std::move(app));
     }
 
@@ -262,6 +275,9 @@ std::vector<ManagedApp> AppManagerModel::ScanApps() const {
     // 4. Attach package metadata and status flags.
     for (auto& app : apps) {
         auto ownerIt = ownerMap.find(app.execBinary);
+        if (ownerIt == ownerMap.end()) {
+            ownerIt = ownerMap.find(app.desktopPath);
+        }
         if (ownerIt != ownerMap.end()) {
             app.packageName = ownerIt->second;
         }
@@ -279,6 +295,29 @@ std::vector<ManagedApp> AppManagerModel::ScanApps() const {
 
         app.protectedPkg = IsProtectedPackage(app.packageName, essential);
         app.orphanIcon = app.packageName.empty() && !ExecutableExists(app.execBinary);
+
+        // Fallback size calculation when dpkg Installed-Size is missing/0 or app is local.
+        if (app.installedSizeKB == 0) {
+            uint64_t totalBytes = 0;
+            std::error_code szEc;
+            const std::string localDir = ExtractSafeLocalAppDir(app.execBinary);
+            if (!localDir.empty() && fs::exists(localDir, szEc)) {
+                size_t filesSeen = 0;
+                fs::recursive_directory_iterator it(localDir, fs::directory_options::skip_permission_denied, szEc);
+                fs::recursive_directory_iterator end;
+                for (; !szEc && it != end && filesSeen < 500; it.increment(szEc)) {
+                    if (it->is_regular_file(szEc)) {
+                        totalBytes += it->file_size(szEc);
+                        ++filesSeen;
+                    }
+                }
+            } else if (!app.execBinary.empty() && fs::is_regular_file(app.execBinary, szEc)) {
+                totalBytes = fs::file_size(app.execBinary, szEc);
+            }
+            if (totalBytes > 0) {
+                app.installedSizeKB = std::max<uint64_t>(1, totalBytes / 1024ULL);
+            }
+        }
     }
 
     std::sort(apps.begin(), apps.end(), [](const ManagedApp& a, const ManagedApp& b) {
@@ -495,6 +534,51 @@ bool AppManagerModel::DeleteUserFile(const std::string& path) const {
         return false;
     }
     return SafeRemoveFile(path);
+}
+
+std::string AppManagerModel::ExtractSafeLocalAppDir(const std::string& execBinary) {
+    if (execBinary.empty() || execBinary.find("..") != std::string::npos) {
+        return "";
+    }
+    // Must start with "/home/<user>/<appdir>/..."
+    if (execBinary.rfind("/home/", 0) != 0) {
+        return "";
+    }
+    size_t userStart = 6;
+    size_t userEnd = execBinary.find('/', userStart);
+    if (userEnd == std::string::npos || userEnd == userStart) {
+        return "";
+    }
+    size_t dirStart = userEnd + 1;
+    size_t dirEnd = execBinary.find('/', dirStart);
+    // Require at least one file inside <appdir> so we never match /home/<user>/script.sh
+    if (dirEnd == std::string::npos || dirEnd == dirStart) {
+        return "";
+    }
+    std::string appDirName = execBinary.substr(dirStart, dirEnd - dirStart);
+    if (appDirName.empty() || appDirName.front() == '.') {
+        return "";
+    }
+    static const std::unordered_set<std::string> kBlockedHomeDirs = {
+        "downloads", "desktop", "documents", "pictures", "videos",
+        "music", "public", "templates", "firmwares", "zero-manager-test", "zero-flasher-test"
+    };
+    if (kBlockedHomeDirs.count(ToLower(appDirName)) > 0) {
+        return "";
+    }
+    return execBinary.substr(0, dirEnd);
+}
+
+bool AppManagerModel::DeleteLocalApp(const std::string& appDir, const std::string& desktopPath) const {
+    if (appDir.empty() || ExtractSafeLocalAppDir(appDir + "/dummy") != appDir) {
+        return false;
+    }
+    if (!desktopPath.empty()) {
+        RemoveOrphanIcon(desktopPath);
+    }
+    std::error_code ec;
+    fs::remove_all(appDir, ec);
+    return !ec;
 }
 
 ActionResult AppManagerModel::RepairDpkg(OutputLineCallback onLine) const {
