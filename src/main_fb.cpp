@@ -311,7 +311,7 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
     switch (vm.GetScreen()) {
         case ScreenId::Home:
             topLeft = I18n::Tr(StrKey::AppTitle);
-            topRight = "v1.2.3";
+            topRight = "v1.2.6";
             break;
         case ScreenId::Health: {
             const auto& hr = vm.GetHealthReport();
@@ -400,7 +400,10 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
             for (int slot = 0; slot < kVisibleListRows && (start + slot) < count; ++slot) {
                 int idx = start + slot;
                 const auto& app = apps[static_cast<size_t>(idx)];
-                std::string right = app.protectedPkg ? "[LOCK]" : AppManagerModel::FormatSizeKB(app.installedSizeKB);
+                std::string sizeLabel = (app.installedSizeKB > 0)
+                    ? AppManagerModel::FormatSizeKB(app.installedSizeKB)
+                    : (app.version.empty() ? "—" : ("v" + app.version));
+                std::string right = app.protectedPkg ? "[LOCK]" : sizeLabel;
                 if (app.hidden) right = "[HID] " + right;
                 uint32_t col = app.protectedPkg ? kWarningColor : (app.brokenPkg ? kDangerColor : kTextSecondary);
                 DrawRow(fb, slot, app.name, right, idx == cursor, col);
