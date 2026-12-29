@@ -228,37 +228,49 @@ std::vector<ManagedApp> AppManagerModel::ScanApps() const {
         }
     }
 
-    std::error_code ec;
-    if (!fs::exists(applicationsDir_, ec)) {
-        return apps;
+    // 2. Parse .desktop entries from APPLaunch dir and user ~/.local/share/applications (deduped by filename).
+    std::vector<std::string> scanDirs = {applicationsDir_};
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0] != '\0') {
+            scanDirs.push_back(std::string(home) + "/.local/share/applications");
+        }
     }
-
-    // 2. Parse all .desktop entries first and resolve binary paths in-process (no `which` spawns).
+    std::error_code ec;
+    std::unordered_set<std::string> seenDesktopNames;
     std::vector<std::string> queryPaths;
-    for (const auto& dirEntry : fs::directory_iterator(applicationsDir_, ec)) {
-        if (!dirEntry.is_regular_file() || dirEntry.path().extension() != ".desktop") {
+    for (const auto& dirPath : scanDirs) {
+        if (!fs::exists(dirPath, ec)) {
             continue;
         }
-        const DesktopEntry desktop = DesktopParser::ParseFile(dirEntry.path().string());
-        if (!desktop.valid) {
-            continue;
-        }
+        for (const auto& dirEntry : fs::directory_iterator(dirPath, ec)) {
+            if (!dirEntry.is_regular_file() || dirEntry.path().extension() != ".desktop") {
+                continue;
+            }
+            const std::string fname = dirEntry.path().filename().string();
+            if (!seenDesktopNames.insert(fname).second) {
+                continue;
+            }
+            const DesktopEntry desktop = DesktopParser::ParseFile(dirEntry.path().string());
+            if (!desktop.valid) {
+                continue;
+            }
 
-        ManagedApp app;
-        app.name = desktop.name;
-        app.desktopPath = desktop.filePath;
-        app.iconPath = desktop.icon;
-        app.execBinary = ResolveBinaryOnPath(desktop.execBinary);
-        app.hidden = desktop.noDisplay;
+            ManagedApp app;
+            app.name = desktop.name;
+            app.desktopPath = desktop.filePath;
+            app.iconPath = desktop.icon;
+            app.execBinary = ResolveBinaryOnPath(desktop.execBinary);
+            app.hidden = desktop.noDisplay;
 
-        if (!app.execBinary.empty()) {
-            queryPaths.push_back(app.execBinary);
+            if (!app.execBinary.empty()) {
+                queryPaths.push_back(app.execBinary);
+            }
+            // Fallback: also query the .desktop file itself so wrapper/symlink apps still map to their .deb package.
+            if (!app.desktopPath.empty()) {
+                queryPaths.push_back(app.desktopPath);
+            }
+            apps.push_back(std::move(app));
         }
-        // Fallback: also query the .desktop file itself so wrapper/symlink apps still map to their .deb package.
-        if (!app.desktopPath.empty()) {
-            queryPaths.push_back(app.desktopPath);
-        }
-        apps.push_back(std::move(app));
     }
 
     // 3. Single batched `dpkg-query -S` call for ALL apps (10-20x faster than 40 separate calls!).
