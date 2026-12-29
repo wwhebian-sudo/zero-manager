@@ -96,6 +96,13 @@ void TestDpkgParsersAndProtection() {
     assert(!AppManagerModel::IsSafeUserFileToDelete("/home/hebian/../etc/shadow"));
     assert(AppManagerModel::IsSafeUserFileToDelete("/home/hebian/Downloads/demo.deb"));
 
+    // Local app folder safety checks
+    assert(AppManagerModel::ExtractSafeLocalAppDir("/home/hebian/ZeroDeck/run.sh") == "/home/hebian/ZeroDeck");
+    assert(AppManagerModel::ExtractSafeLocalAppDir("/home/hebian/run.sh").empty());
+    assert(AppManagerModel::ExtractSafeLocalAppDir("/home/hebian/Downloads/app.sh").empty());
+    assert(AppManagerModel::ExtractSafeLocalAppDir("/home/hebian/.local/bin/app").empty());
+    assert(AppManagerModel::ExtractSafeLocalAppDir("/usr/bin/zero-manager").empty());
+
     assert(AppManagerModel::ParseDpkgOwnerOutput("cz-wifi: /usr/bin/cz-wifi\n") == "cz-wifi");
     assert(AppManagerModel::ParseDpkgOwnerOutput("dpkg-query: no path found matching pattern /tmp/x") == "");
     assert(AppManagerModel::FormatSizeKB(1536) == "1.5 MB");
