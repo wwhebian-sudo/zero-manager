@@ -21,6 +21,7 @@
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -31,6 +32,88 @@ using namespace zeromanager::ui;
 
 std::atomic<bool> g_running{true};
 std::atomic<bool> g_dirty{true};
+
+struct AuthState {
+    bool active = false;
+    bool failed = false;
+    bool success = false;
+    std::string password;
+    std::string message;
+};
+
+AuthState g_auth;
+
+bool HasSudoersPolicy() {
+    return access("/etc/sudoers.d/zero-manager", F_OK) == 0;
+}
+
+// Securely pipes the password to `sudo -S -p ""` in memory (never touches disk or shell).
+bool InstallSudoersWithPassword(std::string& password) {
+    constexpr const char* kSrc = "/usr/share/zero-manager/zero-manager.sudoers";
+    if (access(kSrc, R_OK) != 0) {
+        std::fill(password.begin(), password.end(), '\0');
+        password.clear();
+        return false;
+    }
+
+    int inPipe[2];
+    if (pipe(inPipe) != 0) {
+        std::fill(password.begin(), password.end(), '\0');
+        password.clear();
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(inPipe[0]);
+        close(inPipe[1]);
+        std::fill(password.begin(), password.end(), '\0');
+        password.clear();
+        return false;
+    }
+    if (pid == 0) {
+        close(inPipe[1]);
+        dup2(inPipe[0], STDIN_FILENO);
+        close(inPipe[0]);
+        int devNull = open("/dev/null", O_WRONLY);
+        if (devNull >= 0) {
+            dup2(devNull, STDOUT_FILENO);
+            dup2(devNull, STDERR_FILENO);
+            close(devNull);
+        }
+        char* const argv[] = {
+            const_cast<char*>("sudo"),
+            const_cast<char*>("-S"),
+            const_cast<char*>("-p"),
+            const_cast<char*>(""),
+            const_cast<char*>("/usr/bin/install"),
+            const_cast<char*>("-o"),
+            const_cast<char*>("root"),
+            const_cast<char*>("-g"),
+            const_cast<char*>("root"),
+            const_cast<char*>("-m"),
+            const_cast<char*>("0440"),
+            const_cast<char*>(kSrc),
+            const_cast<char*>("/etc/sudoers.d/zero-manager"),
+            nullptr
+        };
+        execvp("sudo", argv);
+        _exit(127);
+    }
+
+    close(inPipe[0]);
+    std::string payload = password + "\n";
+    ssize_t wr = write(inPipe[1], payload.data(), payload.size());
+    (void)wr;
+    std::fill(payload.begin(), payload.end(), '\0');
+    std::fill(password.begin(), password.end(), '\0');
+    password.clear();
+    close(inPipe[1]);
+
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
 
 void HandleSignal(int) {
     g_running = false;
@@ -311,7 +394,7 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
     switch (vm.GetScreen()) {
         case ScreenId::Home:
             topLeft = I18n::Tr(StrKey::AppTitle);
-            topRight = "v1.2.6";
+            topRight = "v1.3.1";
             break;
         case ScreenId::Health: {
             const auto& hr = vm.GetHealthReport();
@@ -551,6 +634,33 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
         }
     }
 
+    // One-time Admin Password Setup Modal (when /etc/sudoers.d/zero-manager is absent)
+    if (g_auth.active) {
+        const bool zh = (vm.GetLanguage() == Language::ZH);
+        const int mw = fb.Width() - 28;
+        const int mh = 112;
+        const int mx = (fb.Width() - mw) / 2;
+        const int my = (fb.Height() - mh) / 2;
+        fb.FillRect(mx, my, mw, mh, kBarColor);
+        fb.DrawRectBorder(mx, my, mw, mh, kAccentColor);
+
+        fb.DrawText(mx + 12, my + 24, zh ? "首次授权 - 请输入设备密码" : "First-Time Admin Password", kWarningColor, mw - 24);
+        fb.DrawText(mx + 12, my + 44, zh ? "仅需一次，之后免密卸载/修复" : "One-time setup for passwordless ops", kTextSecondary, mw - 24);
+
+        // Masked password box
+        fb.FillRect(mx + 12, my + 56, mw - 24, 24, kBgColor);
+        fb.DrawRectBorder(mx + 12, my + 56, mw - 24, 24, g_auth.failed ? kDangerColor : kAccentColor);
+        std::string masked(g_auth.password.size(), '*');
+        masked.push_back('_');
+        fb.DrawText(mx + 18, my + 73, masked, kTextPrimary, mw - 36);
+
+        if (!g_auth.message.empty()) {
+            fb.DrawText(mx + 12, my + 98, g_auth.message, g_auth.failed ? kDangerColor : kSuccessColor, mw - 24);
+        } else {
+            fb.DrawText(mx + 12, my + 98, zh ? "[Enter] 授权   [Esc] 取消" : "[Enter] Authorize  [Esc] Cancel", kAccentColor, mw - 24);
+        }
+    }
+
     fb.Present();
 }
 
@@ -612,6 +722,54 @@ int main() {
                         continue;
                     }
                     if (ev.value == 0) continue; // Only handle press / repeat
+
+                    if (g_auth.active) {
+                        const bool zh = (vm.GetLanguage() == Language::ZH);
+                        if (ev.code == KEY_ESC) {
+                            std::fill(g_auth.password.begin(), g_auth.password.end(), '\0');
+                            g_auth.password.clear();
+                            g_auth.active = false;
+                            g_auth.failed = false;
+                            g_auth.message.clear();
+                            g_dirty = true;
+                        } else if (ev.code == KEY_BACKSPACE) {
+                            if (!g_auth.password.empty()) g_auth.password.pop_back();
+                            g_auth.failed = false;
+                            g_auth.message.clear();
+                            g_dirty = true;
+                        } else if (ev.code == KEY_ENTER || ev.code == KEY_KPENTER) {
+                            if (InstallSudoersWithPassword(g_auth.password)) {
+                                g_auth.active = false;
+                                g_auth.failed = false;
+                                g_auth.success = true;
+                                g_auth.message.clear();
+                                vm.OnEnter(); // Immediately proceed with the action the user confirmed!
+                            } else {
+                                g_auth.failed = true;
+                                g_auth.message = zh ? "密码不正确，请重试" : "Wrong password, try again";
+                            }
+                            g_dirty = true;
+                        } else {
+                            char ch = KeyCodeToChar(ev.code, shiftHeld);
+                            if (ch != 0 && g_auth.password.size() < 64) {
+                                g_auth.password.push_back(ch);
+                                g_auth.failed = false;
+                                g_auth.message.clear();
+                                g_dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // If a Confirm dialog is accepted and sudoers isn't set up yet, prompt once!
+                    if (vm.GetModal() == ModalType::Confirm && vm.GetModalCursor() == 1 &&
+                        (ev.code == KEY_ENTER || ev.code == KEY_KPENTER || ev.code == KEY_SPACE) &&
+                        !HasSudoersPolicy() && access("/usr/share/zero-manager/zero-manager.sudoers", R_OK) == 0) {
+                        g_auth = AuthState{};
+                        g_auth.active = true;
+                        g_dirty = true;
+                        continue;
+                    }
 
                     if (ev.code == KEY_UP || ev.code == KEY_LEFT) {
                         vm.MoveSelection(-1);
