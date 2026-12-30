@@ -394,7 +394,7 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
     switch (vm.GetScreen()) {
         case ScreenId::Home:
             topLeft = I18n::Tr(StrKey::AppTitle);
-            topRight = "v1.3.2";
+            topRight = "v1.3.3";
             break;
         case ScreenId::Health: {
             const auto& hr = vm.GetHealthReport();
@@ -553,7 +553,9 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
     const int hintY = kTopBarHeight + kContentHeight;
     fb.FillRect(0, hintY, fb.Width(), kHintBarHeight, kBarColor);
     std::string hint;
-    if (vm.GetModal() == ModalType::Progress || vm.GetModal() == ModalType::Result) {
+    if (vm.GetModal() == ModalType::Result) {
+        hint = (vm.GetLanguage() == Language::ZH) ? "[Enter/Esc] 关闭   [Tab] 日志" : "[Enter/Esc] Close   [Tab] Log";
+    } else if (vm.GetModal() == ModalType::Progress) {
         hint = std::string(I18n::Tr(StrKey::HintShowLog)) + "   " + I18n::Tr(StrKey::HintConfirm);
     } else if (vm.GetModal() != ModalType::None) {
         hint = std::string(I18n::Tr(StrKey::HintConfirm)) + "   " + I18n::Tr(StrKey::HintCancel);
