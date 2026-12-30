@@ -179,6 +179,8 @@ private:
     std::string pendingTargetDesktop_;
     bool pendingServiceEnable_ = false;
     bool pendingServiceUserUnit_ = false;
+    std::string lastRemovedPkg_;
+    bool lastActionWasAppRemoval_ = false;
 
     mutable std::mutex taskMutex_;
     TaskState task_;
