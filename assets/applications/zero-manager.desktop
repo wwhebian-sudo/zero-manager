@@ -1,8 +1,8 @@
 [Desktop Entry]
 Name=Zero Manager
 Name[zh_CN]=Zero 管家
-Comment=Manage apps, repair dpkg, clean storage & check status
-Comment[zh_CN]=应用管理、一键修复、空间清理与设备状态监控
+Comment=System health check, task manager, disk analyzer, TF benchmark & hardware tester
+Comment[zh_CN]=系统体检、进程内存、大文件分析、TF测速、网络诊断与按键测试
 Exec=/usr/bin/zero-manager
 Icon=/usr/share/APPLaunch/share/images/zero-manager.png
 Terminal=false
