@@ -7,11 +7,13 @@
 #include "model/NetworkRescueModel.h"
 #include "model/StartupServiceModel.h"
 #include "model/SystemInfoModel.h"
+#include "model/SystemToolsModel.h"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -20,10 +22,13 @@ namespace zeromanager {
 enum class ScreenId {
     Home,
     Health,
+    Tasks,
     Apps,
     Fix,
     Network,
     Storage,
+    DiskAnalyzer,
+    Hardware,
     Startup,
     Backup,
     Status
@@ -32,6 +37,7 @@ enum class ScreenId {
 enum class ModalType {
     None,
     AppActions,
+    AppInfo,
     Confirm,
     Progress,
     Result
@@ -39,15 +45,11 @@ enum class ModalType {
 
 enum class ConfirmAction {
     None,
-    UninstallApp,
-    PurgeApp,
-    ForcePurgeBroken,
-    RemoveOrphanIcon,
-    DeleteLocalApp,
-    PurgeLeftoverConfigs,
+    KillProcess,
+    DropCaches,
     RepairDpkg,
     CleanAptCache,
-    AutoremoveUnused,
+    RunDiskBenchmark,
     RestartLauncher,
     ToggleStartupService,
     ReconnectWifi,
@@ -57,7 +59,7 @@ enum class ConfirmAction {
 };
 
 struct AppActionItem {
-    enum class Kind { Info, ToggleHide, Uninstall, Purge, RemoveShortcut, DeleteLocalApp };
+    enum class Kind { Launch, Info, ToggleFavorite, ToggleHide };
     Kind kind;
     std::string label;
     bool enabled = true;
@@ -92,6 +94,12 @@ public:
     bool IsSearchActive() const { return searchActive_; }
 
     const std::vector<ManagedApp>& GetFilteredApps() const { return filteredApps_; }
+    const ManagedApp& GetSelectedApp() const { return selectedApp_; }
+    bool IsFavorite(const std::string& key) const { return favorites_.count(key) > 0; }
+    const std::vector<ProcessEntry>& GetProcesses() const { return processes_; }
+    const std::vector<DiskUsageEntry>& GetDiskEntries() const { return diskEntries_; }
+    const DiskBenchmarkResult& GetLastBenchmark() const { return lastBenchmark_; }
+    const std::string& GetKernelVersion() const { return kernelVersion_; }
     const std::vector<PackageInfo>& GetBrokenPackages() const { return brokenPackages_; }
     const std::vector<PackageInfo>& GetLeftoverConfigs() const { return leftoverConfigs_; }
     const std::vector<ManagedApp>& GetOrphanIcons() const { return orphanIcons_; }
@@ -110,10 +118,13 @@ public:
 
     // Data refresh
     void RefreshHealth();
+    void RefreshTasks();
     void RefreshApps();
     void RefreshFixData();
     void RefreshNetwork();
     void RefreshStorageData();
+    void RefreshDiskAnalyzer();
+    void RefreshHardware();
     void RefreshStartupServices();
     void RefreshBackup();
     void RefreshStatus();
@@ -142,12 +153,15 @@ private:
     void StartConfirm(ConfirmAction action, const std::string& title, const std::string& message);
     void ExecuteConfirmedAction();
     void RunTaskSyncOrAsync(const std::string& title, std::function<ActionResult(OutputLineCallback)> fn);
+    std::string AppFavoriteKey(const ManagedApp& app) const;
 
     AppManagerModel& appModel_;
     ShellRunner fallbackRunner_;
     const ShellRunner& shellRunner_;
     NetworkRescueModel networkModel_;
     StartupServiceModel startupModel_;
+    SystemToolsModel toolsModel_;
+
     ScreenId screen_ = ScreenId::Home;
     ModalType modal_ = ModalType::None;
     int cursor_ = 0;
@@ -158,6 +172,12 @@ private:
 
     std::vector<ManagedApp> allApps_;
     std::vector<ManagedApp> filteredApps_;
+    std::set<std::string> favorites_;
+    std::vector<ProcessEntry> processes_;
+    std::vector<DiskUsageEntry> diskEntries_;
+    DiskBenchmarkResult lastBenchmark_;
+    std::string kernelVersion_;
+
     std::vector<PackageInfo> brokenPackages_;
     std::vector<PackageInfo> leftoverConfigs_;
     std::vector<ManagedApp> orphanIcons_;
@@ -177,10 +197,9 @@ private:
     std::string confirmMessage_;
     std::string pendingTargetPkg_;
     std::string pendingTargetDesktop_;
+    int pendingTargetPid_ = 0;
     bool pendingServiceEnable_ = false;
     bool pendingServiceUserUnit_ = false;
-    std::string lastRemovedPkg_;
-    bool lastActionWasAppRemoval_ = false;
 
     mutable std::mutex taskMutex_;
     TaskState task_;
