@@ -62,6 +62,35 @@ NetworkDiagnosticReport NetworkRescueModel::RunDiagnostics(Language lang) const 
         storeOk ? "cardputer.cc OK" : (zh ? "暂时无法访问" : "Unreachable")
     });
 
+    // 5. Check SSH service status (helpful for teachers connecting from PC)
+    const CommandResult sshRes = runner_.Run({"systemctl", "is-active", "ssh"});
+    const std::string sshState = TrimOutput(sshRes.output);
+    const bool sshOk = (sshState == "active");
+    report.steps.push_back({
+        zh ? "SSH 远程连接" : "SSH Service",
+        sshOk,
+        sshOk ? (ipOk ? ("ssh @" + ip) : "active") : (zh ? "未开启" : "inactive")
+    });
+
+    // 6. Check Gateway / Ping latency
+    const CommandResult pingRes = runner_.Run({"ping", "-c", "1", "-W", "1", "223.5.5.5"});
+    std::string pingDetail = zh ? "超时" : "timeout";
+    bool pingOk = pingRes.ok();
+    if (pingOk) {
+        size_t pos = pingRes.output.find("time=");
+        if (pos != std::string::npos) {
+            size_t end = pingRes.output.find(" ", pos + 5);
+            pingDetail = pingRes.output.substr(pos + 5, (end == std::string::npos) ? 8 : (end - pos - 5)) + " ms";
+        } else {
+            pingDetail = "OK";
+        }
+    }
+    report.steps.push_back({
+        zh ? "公网延迟" : "Internet Ping",
+        pingOk,
+        pingDetail
+    });
+
     report.allPassed = wifiOk && ipOk && dnsOk && storeOk;
     if (report.allPassed) {
         report.summary = zh ? "网络正常，可以正常下载与更新" : "Network healthy";
