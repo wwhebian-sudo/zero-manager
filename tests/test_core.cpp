@@ -7,6 +7,7 @@
 #include "model/NetworkRescueModel.h"
 #include "model/StartupServiceModel.h"
 #include "model/SystemInfoModel.h"
+#include "model/SystemToolsModel.h"
 #include "viewmodel/MainViewModel.h"
 
 #include <cassert>
@@ -169,9 +170,9 @@ void TestViewModelNavigationAndLang() {
     vm.OnTab();
     assert(vm.GetLanguage() == Language::EN);
 
-    // Move to item 8 (Language toggle) and press Enter
-    vm.MoveSelection(8);
-    assert(vm.GetCursor() == 8);
+    // Move to item 11 (Language toggle) and press Enter
+    vm.MoveSelection(11);
+    assert(vm.GetCursor() == 11);
     vm.OnEnter();
     assert(vm.GetLanguage() == Language::ZH);
 
@@ -206,12 +207,46 @@ void TestHealthCheck() {
 
 void TestNetworkRescue() {
     FakeShellRunner runner;
-    runner.nextResult = {0, "MyWiFi\n"};
+    runner.nextResult = {0, "active\n"};
     NetworkRescueModel net(runner);
     auto rep = net.RunDiagnostics(Language::EN);
-    assert(rep.steps.size() == 4);
+    assert(rep.steps.size() == 6);
     assert(rep.allPassed);
-    assert(runner.recordedCalls.size() == 4);
+    assert(runner.recordedCalls.size() == 6);
+}
+
+void TestSystemToolsModel() {
+    const std::string psOut =
+        "    1   4096  0.1 systemd\n"
+        " 1234  45000  8.5 python3\n"
+        "  567  12000  1.2 APPLaunch\n";
+    auto procs = SystemToolsModel::ParsePsOutput(psOut, 10);
+    assert(procs.size() == 3);
+    assert(procs[0].name == "python3");
+    assert(!procs[0].protectedProc);
+    assert(procs[1].protectedProc); // APPLaunch protected
+    assert(procs[2].protectedProc); // systemd PID 1 protected
+
+    FakeShellRunner runner;
+    SystemToolsModel tools(runner);
+    auto blocked = tools.KillProcess(1, "systemd");
+    assert(!blocked.ok());
+    assert(runner.recordedCalls.empty());
+
+    auto killed = tools.KillProcess(1234, "python3");
+    assert(killed.ok());
+    assert(runner.recordedCalls.size() == 1);
+
+    const std::string duOut = "2048\t/home/hebian/roms\n512\t/home/hebian/notes.txt\n";
+    auto entries = SystemToolsModel::ParseDuOutput(duOut, 10);
+    assert(entries.size() == 2);
+    assert(entries[0].sizeKB == 2048);
+    assert(SystemToolsModel::FormatSizeKB(2048) == "2.0 MB");
+
+    auto bench = SystemToolsModel::RunDiskSpeedTest("", 2);
+    assert(bench.success);
+    assert(bench.writeMBps > 0.0);
+    assert(bench.readMBps > 0.0);
 }
 
 void TestBackupModel() {
@@ -260,6 +295,7 @@ int main() {
     TestViewModelNavigationAndLang();
     TestHealthCheck();
     TestNetworkRescue();
+    TestSystemToolsModel();
     TestBackupModel();
     TestStartupServiceModel();
     std::cout << "All Zero Manager core tests passed!" << std::endl;
