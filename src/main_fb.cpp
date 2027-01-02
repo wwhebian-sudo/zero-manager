@@ -2,26 +2,29 @@
 #include "model/I18n.h"
 #include "model/ShellRunner.h"
 #include "model/SystemInfoModel.h"
+#include "model/SystemToolsModel.h"
 #include "view/UiTheme.h"
 #include "viewmodel/MainViewModel.h"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <iomanip>
 #include <iostream>
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <set>
 #include <sstream>
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -33,87 +36,18 @@ using namespace zeromanager::ui;
 std::atomic<bool> g_running{true};
 std::atomic<bool> g_dirty{true};
 
-struct AuthState {
-    bool active = false;
-    bool failed = false;
-    bool success = false;
-    std::string password;
-    std::string message;
+// Interactive Hardware sub-modes (handled cleanly inside main_fb)
+enum class HwMode {
+    Menu,
+    KeyTest,
+    ScreenTest
 };
 
-AuthState g_auth;
-
-bool HasSudoersPolicy() {
-    return access("/etc/sudoers.d/zero-manager", F_OK) == 0;
-}
-
-// Securely pipes the password to `sudo -S -p ""` in memory (never touches disk or shell).
-bool InstallSudoersWithPassword(std::string& password) {
-    constexpr const char* kSrc = "/usr/share/zero-manager/zero-manager.sudoers";
-    if (access(kSrc, R_OK) != 0) {
-        std::fill(password.begin(), password.end(), '\0');
-        password.clear();
-        return false;
-    }
-
-    int inPipe[2];
-    if (pipe(inPipe) != 0) {
-        std::fill(password.begin(), password.end(), '\0');
-        password.clear();
-        return false;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(inPipe[0]);
-        close(inPipe[1]);
-        std::fill(password.begin(), password.end(), '\0');
-        password.clear();
-        return false;
-    }
-    if (pid == 0) {
-        close(inPipe[1]);
-        dup2(inPipe[0], STDIN_FILENO);
-        close(inPipe[0]);
-        int devNull = open("/dev/null", O_WRONLY);
-        if (devNull >= 0) {
-            dup2(devNull, STDOUT_FILENO);
-            dup2(devNull, STDERR_FILENO);
-            close(devNull);
-        }
-        char* const argv[] = {
-            const_cast<char*>("sudo"),
-            const_cast<char*>("-S"),
-            const_cast<char*>("-p"),
-            const_cast<char*>(""),
-            const_cast<char*>("/usr/bin/install"),
-            const_cast<char*>("-o"),
-            const_cast<char*>("root"),
-            const_cast<char*>("-g"),
-            const_cast<char*>("root"),
-            const_cast<char*>("-m"),
-            const_cast<char*>("0440"),
-            const_cast<char*>(kSrc),
-            const_cast<char*>("/etc/sudoers.d/zero-manager"),
-            nullptr
-        };
-        execvp("sudo", argv);
-        _exit(127);
-    }
-
-    close(inPipe[0]);
-    std::string payload = password + "\n";
-    ssize_t wr = write(inPipe[1], payload.data(), payload.size());
-    (void)wr;
-    std::fill(payload.begin(), payload.end(), '\0');
-    std::fill(password.begin(), password.end(), '\0');
-    password.clear();
-    close(inPipe[1]);
-
-    int st = 0;
-    waitpid(pid, &st, 0);
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-}
+HwMode g_hwMode = HwMode::Menu;
+std::set<uint16_t> g_testedKeys;
+uint16_t g_lastKeyCode = 0;
+int g_escCountInKeyTest = 0;
+int g_screenColorIdx = 0;
 
 void HandleSignal(int) {
     g_running = false;
@@ -385,7 +319,86 @@ void RenderLoadingOverlay(FbCanvas& fb, Language lang) {
     fb.Present();
 }
 
+struct KeyCap {
+    uint16_t code;
+    const char* label;
+};
+
+void RenderKeyTester(FbCanvas& fb, Language lang) {
+    fb.Clear(kBgColor);
+    fb.FillRect(0, 0, fb.Width(), kTopBarHeight, kBarColor);
+    const bool zh = (lang == Language::ZH);
+    fb.DrawText(kHorizontalPad, 16, zh ? "46 键键盘测试" : "46-Key Tester", kTextPrimary);
+    fb.DrawTextRight(fb.Width() - kHorizontalPad, 16,
+                     std::to_string(g_testedKeys.size()) + " keys", kSuccessColor);
+
+    static const std::vector<std::vector<KeyCap>> rows = {
+        {{KEY_ESC, "E"}, {KEY_1, "1"}, {KEY_2, "2"}, {KEY_3, "3"}, {KEY_4, "4"}, {KEY_5, "5"},
+         {KEY_6, "6"}, {KEY_7, "7"}, {KEY_8, "8"}, {KEY_9, "9"}, {KEY_0, "0"}, {KEY_BACKSPACE, "<"}},
+        {{KEY_TAB, "T"}, {KEY_Q, "Q"}, {KEY_W, "W"}, {KEY_E, "E"}, {KEY_R, "R"}, {KEY_T, "T"},
+         {KEY_Y, "Y"}, {KEY_U, "U"}, {KEY_I, "I"}, {KEY_O, "O"}, {KEY_P, "P"}},
+        {{KEY_A, "A"}, {KEY_S, "S"}, {KEY_D, "D"}, {KEY_F, "F"}, {KEY_G, "G"},
+         {KEY_H, "H"}, {KEY_J, "J"}, {KEY_K, "K"}, {KEY_L, "L"}, {KEY_ENTER, "OK"}},
+        {{KEY_LEFTSHIFT, "SH"}, {KEY_Z, "Z"}, {KEY_X, "X"}, {KEY_C, "C"}, {KEY_V, "V"},
+         {KEY_B, "B"}, {KEY_N, "N"}, {KEY_M, "M"}, {KEY_SPACE, "SP"}}
+    };
+
+    int startY = 30;
+    int cellH = 22;
+    int gap = 3;
+    for (size_t r = 0; r < rows.size(); ++r) {
+        const auto& row = rows[r];
+        int cellW = (fb.Width() - 16 - static_cast<int>(row.size() - 1) * gap) / static_cast<int>(row.size());
+        int x = 8;
+        int y = startY + static_cast<int>(r) * (cellH + 4);
+        for (const auto& k : row) {
+            bool tested = g_testedKeys.count(k.code) > 0;
+            bool last = (k.code == g_lastKeyCode && g_lastKeyCode != 0);
+            uint32_t bg = last ? kWarningColor : (tested ? kSuccessColor : kBarColor);
+            uint32_t fg = (last || tested) ? 0x000000 : kTextPrimary;
+            fb.FillRect(x, y, cellW, cellH, bg);
+            fb.DrawRectBorder(x, y, cellW, cellH, tested ? kSuccessColor : kAccentColor);
+            int tw = fb.MeasureText(k.label);
+            fb.DrawText(x + (cellW - tw) / 2, y + 15, k.label, fg);
+            x += cellW + gap;
+        }
+    }
+
+    const int hintY = kTopBarHeight + kContentHeight;
+    fb.FillRect(0, hintY, fb.Width(), kHintBarHeight, kBarColor);
+    fb.DrawText(kHorizontalPad, hintY + 15,
+                zh ? "按任意键测试   连按两次 [Esc] 退出" : "Press keys to test   Press [Esc] x2 to exit",
+                kAccentColor);
+    fb.Present();
+}
+
+void RenderScreenTester(FbCanvas& fb, Language lang) {
+    static const uint32_t kColors[] = {0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF, 0x000000};
+    static const char* kNamesEn[] = {"RED", "GREEN", "BLUE", "WHITE", "BLACK"};
+    static const char* kNamesZh[] = {"红色", "绿色", "蓝色", "白色", "黑色"};
+    const int idx = g_screenColorIdx % 5;
+    fb.Clear(kColors[idx]);
+    uint32_t textCol = (idx == 3 || idx == 1) ? 0x000000 : 0xFFFFFF;
+    std::string label = (lang == Language::ZH)
+        ? (std::string(kNamesZh[idx]) + "  [Enter] 切色  [Esc] 退出")
+        : (std::string(kNamesEn[idx]) + "  [Enter] Next  [Esc] Exit");
+    fb.DrawText(10, 22, label, textCol);
+    fb.Present();
+}
+
 void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
+    if (vm.GetScreen() == ScreenId::Hardware) {
+        if (g_hwMode == HwMode::KeyTest) {
+            RenderKeyTester(fb, vm.GetLanguage());
+            return;
+        }
+        if (g_hwMode == HwMode::ScreenTest) {
+            RenderScreenTester(fb, vm.GetLanguage());
+            return;
+        }
+    }
+
+    const bool zh = (vm.GetLanguage() == Language::ZH);
     fb.Clear(kBgColor);
 
     // Top Bar
@@ -394,12 +407,18 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
     switch (vm.GetScreen()) {
         case ScreenId::Home:
             topLeft = I18n::Tr(StrKey::AppTitle);
-            topRight = "v1.3.3";
+            topRight = "v1.4.0";
             break;
         case ScreenId::Health: {
             const auto& hr = vm.GetHealthReport();
             topLeft = I18n::Tr(StrKey::MenuHealth);
             topRight = std::to_string(hr.score) + " · " + hr.grade;
+            break;
+        }
+        case ScreenId::Tasks: {
+            const auto& st = vm.GetSystemStatus();
+            topLeft = I18n::Tr(StrKey::MenuTasks);
+            topRight = std::to_string(st.memUsedMB) + "/" + std::to_string(st.memTotalMB) + " MB";
             break;
         }
         case ScreenId::Apps:
@@ -409,7 +428,7 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
         case ScreenId::Fix: {
             size_t issues = vm.GetBrokenPackages().size() + vm.GetOrphanIcons().size() + vm.GetLeftoverConfigs().size();
             topLeft = I18n::Tr(StrKey::MenuFix);
-            topRight = std::to_string(issues) + (vm.GetLanguage() == Language::ZH ? " 个问题" : " issues");
+            topRight = std::to_string(issues) + (zh ? " 项提醒" : " alerts");
             break;
         }
         case ScreenId::Network:
@@ -422,6 +441,14 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
             topRight = std::to_string(cacheMB) + " MB";
             break;
         }
+        case ScreenId::DiskAnalyzer:
+            topLeft = I18n::Tr(StrKey::MenuDiskAnalyzer);
+            topRight = std::to_string(vm.GetDiskEntries().size());
+            break;
+        case ScreenId::Hardware:
+            topLeft = I18n::Tr(StrKey::MenuHardware);
+            topRight = std::to_string(static_cast<int>(vm.GetSystemStatus().cpuTempC)) + " C";
+            break;
         case ScreenId::Startup:
             topLeft = I18n::Tr(StrKey::MenuStartup);
             topRight = std::to_string(vm.GetStartupServices().size());
@@ -444,16 +471,19 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
         struct Item { StrKey key; std::string desc; };
         const Item items[] = {
             {StrKey::MenuHealth, I18n::Tr(StrKey::MenuHealthDesc)},
+            {StrKey::MenuTasks, I18n::Tr(StrKey::MenuTasksDesc)},
             {StrKey::MenuApps, I18n::Tr(StrKey::MenuAppsDesc)},
             {StrKey::MenuFix, I18n::Tr(StrKey::MenuFixDesc)},
             {StrKey::MenuNetwork, I18n::Tr(StrKey::MenuNetworkDesc)},
             {StrKey::MenuStorage, I18n::Tr(StrKey::MenuStorageDesc)},
+            {StrKey::MenuDiskAnalyzer, I18n::Tr(StrKey::MenuDiskAnalyzerDesc)},
+            {StrKey::MenuHardware, I18n::Tr(StrKey::MenuHardwareDesc)},
             {StrKey::MenuStartup, I18n::Tr(StrKey::MenuStartupDesc)},
             {StrKey::MenuBackup, I18n::Tr(StrKey::MenuBackupDesc)},
             {StrKey::MenuStatus, I18n::Tr(StrKey::MenuStatusDesc)},
             {StrKey::MenuLanguage, "EN / 中文"}
         };
-        const int count = 9;
+        const int count = 12;
         const int start = (cursor >= kVisibleListRows) ? (cursor - kVisibleListRows + 1) : 0;
         for (int slot = 0; slot < kVisibleListRows && (start + slot) < count; ++slot) {
             int idx = start + slot;
@@ -463,7 +493,7 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
         const auto& hr = vm.GetHealthReport();
         if (hr.issues.empty()) {
             DrawRow(fb, 0, std::to_string(hr.score) + " / 100  " + hr.grade, "OK", false, kSuccessColor);
-            DrawRow(fb, 1, vm.GetLanguage() == Language::ZH ? "系统状态非常健康!" : "System looks great!", "", false, kTextSecondary);
+            DrawRow(fb, 1, zh ? "系统状态非常健康!" : "System looks great!", "", false, kTextSecondary);
         } else {
             const int count = static_cast<int>(hr.issues.size());
             const int start = (cursor >= kVisibleListRows) ? (cursor - kVisibleListRows + 1) : 0;
@@ -473,23 +503,40 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
                 DrawRow(fb, slot, iss.title, "-" + std::to_string(iss.penalty), idx == cursor, kWarningColor);
             }
         }
+    } else if (vm.GetScreen() == ScreenId::Tasks) {
+        const auto& procs = vm.GetProcesses();
+        const int count = static_cast<int>(procs.size());
+        if (count == 0) {
+            DrawRow(fb, 0, zh ? "未读取到进程列表" : "No processes found", "", false, kTextSecondary);
+        } else {
+            const int start = (cursor >= kVisibleListRows) ? (cursor - kVisibleListRows + 1) : 0;
+            for (int slot = 0; slot < kVisibleListRows && (start + slot) < count; ++slot) {
+                int idx = start + slot;
+                const auto& p = procs[static_cast<size_t>(idx)];
+                std::string label = p.name + " (" + std::to_string(p.pid) + ")";
+                std::string right = (p.protectedProc ? "[L] " : "") + SystemToolsModel::FormatSizeKB(p.rssKB);
+                DrawRow(fb, slot, label, right, idx == cursor, p.protectedProc ? kWarningColor : kAccentColor);
+            }
+        }
     } else if (vm.GetScreen() == ScreenId::Apps) {
         const auto& apps = vm.GetFilteredApps();
         const int count = static_cast<int>(apps.size());
         if (count == 0) {
-            fb.DrawText(16, kTopBarHeight + 56, vm.GetLanguage() == Language::ZH ? "没有匹配的应用" : "No apps found", kTextSecondary);
+            fb.DrawText(16, kTopBarHeight + 56, zh ? "没有匹配的应用" : "No apps found", kTextSecondary);
         } else {
             const int start = (cursor >= kVisibleListRows) ? (cursor - kVisibleListRows + 1) : 0;
             for (int slot = 0; slot < kVisibleListRows && (start + slot) < count; ++slot) {
                 int idx = start + slot;
                 const auto& app = apps[static_cast<size_t>(idx)];
-                std::string sizeLabel = (app.installedSizeKB > 0)
+                const std::string favKey = app.desktopPath.empty() ? app.name : app.desktopPath;
+                const bool isFav = vm.IsFavorite(favKey);
+                std::string title = isFav ? ("* " + app.name) : app.name;
+                std::string right = (app.installedSizeKB > 0)
                     ? AppManagerModel::FormatSizeKB(app.installedSizeKB)
                     : (app.version.empty() ? "—" : ("v" + app.version));
-                std::string right = app.protectedPkg ? "[LOCK]" : sizeLabel;
                 if (app.hidden) right = "[HID] " + right;
-                uint32_t col = app.protectedPkg ? kWarningColor : (app.brokenPkg ? kDangerColor : kTextSecondary);
-                DrawRow(fb, slot, app.name, right, idx == cursor, col);
+                uint32_t col = isFav ? kWarningColor : (app.brokenPkg ? kDangerColor : kTextSecondary);
+                DrawRow(fb, slot, title, right, idx == cursor, col);
             }
         }
     } else if (vm.GetScreen() == ScreenId::Fix) {
@@ -500,29 +547,55 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
         const int start = (cursor >= kVisibleListRows) ? (cursor - kVisibleListRows + 1) : 0;
         for (int slot = 0; slot < kVisibleListRows && (start + slot) < count; ++slot) {
             int idx = start + slot;
-            if (idx == 0) DrawRow(fb, slot, I18n::Tr(StrKey::FixRepairDpkg), "apt -f", idx == cursor, kTextSecondary);
+            if (idx == 0) DrawRow(fb, slot, I18n::Tr(StrKey::FixRepairDpkg), "apt -f", idx == cursor, kAccentColor);
             else if (idx == 1) DrawRow(fb, slot, I18n::Tr(StrKey::FixBrokenPkgs), std::to_string(brokenCount), idx == cursor, brokenCount > 0 ? kDangerColor : kSuccessColor);
             else if (idx == 2) DrawRow(fb, slot, I18n::Tr(StrKey::FixOrphanIcons), std::to_string(orphanCount), idx == cursor, orphanCount > 0 ? kWarningColor : kSuccessColor);
-            else if (idx == 3) DrawRow(fb, slot, vm.GetLanguage() == Language::ZH ? "残留配置" : "Leftover Cfg", std::to_string(leftoverCount), idx == cursor, leftoverCount > 0 ? kWarningColor : kSuccessColor);
-            else if (idx == 4) DrawRow(fb, slot, I18n::Tr(StrKey::FixReloadHome), "APPLaunch", idx == cursor, kTextSecondary);
+            else if (idx == 3) DrawRow(fb, slot, zh ? "残留配置 (仅检测)" : "Leftover Cfg (info)", std::to_string(leftoverCount), idx == cursor, leftoverCount > 0 ? kWarningColor : kSuccessColor);
+            else if (idx == 4) DrawRow(fb, slot, I18n::Tr(StrKey::FixReloadHome), "APPLaunch", idx == cursor, kAccentColor);
         }
     } else if (vm.GetScreen() == ScreenId::Network) {
         const auto& rep = vm.GetNetworkReport();
         const int count = static_cast<int>(rep.steps.size());
-        for (int slot = 0; slot < kVisibleListRows && slot < count; ++slot) {
-            const auto& st = rep.steps[static_cast<size_t>(slot)];
-            DrawRow(fb, slot, st.label, st.detail, slot == cursor, st.passed ? kSuccessColor : kDangerColor);
+        const int start = (cursor >= kVisibleListRows) ? (cursor - kVisibleListRows + 1) : 0;
+        for (int slot = 0; slot < kVisibleListRows && (start + slot) < count; ++slot) {
+            int idx = start + slot;
+            const auto& st = rep.steps[static_cast<size_t>(idx)];
+            DrawRow(fb, slot, st.label, st.detail, idx == cursor, st.passed ? kSuccessColor : kDangerColor);
         }
     } else if (vm.GetScreen() == ScreenId::Storage) {
         uint64_t cacheMB = vm.GetAptCacheBytes() / (1024ULL * 1024ULL);
+        const auto& bench = vm.GetLastBenchmark();
+        std::string benchRight = bench.success ? bench.message : "8MB";
         DrawRow(fb, 0, I18n::Tr(StrKey::StorageAptCache), std::to_string(cacheMB) + " MB", cursor == 0, kTextSecondary);
-        DrawRow(fb, 1, I18n::Tr(StrKey::StorageUnusedDeps), "autoremove", cursor == 1, kTextSecondary);
-        DrawRow(fb, 2, I18n::Tr(StrKey::StorageTempLogs), "cache", cursor == 2, kTextSecondary);
+        DrawRow(fb, 1, I18n::Tr(StrKey::MenuDiskAnalyzer), zh ? "查看占用" : "inspect", cursor == 1, kAccentColor);
+        DrawRow(fb, 2, zh ? "TF 卡读写测速" : "TF Speed Test", benchRight, cursor == 2, bench.success ? kSuccessColor : kAccentColor);
+    } else if (vm.GetScreen() == ScreenId::DiskAnalyzer) {
+        const auto& entries = vm.GetDiskEntries();
+        const int count = static_cast<int>(entries.size());
+        if (count == 0) {
+            DrawRow(fb, 0, zh ? "未发现大文件或目录" : "Directory empty", "", false, kTextSecondary);
+        } else {
+            const int start = (cursor >= kVisibleListRows) ? (cursor - kVisibleListRows + 1) : 0;
+            for (int slot = 0; slot < kVisibleListRows && (start + slot) < count; ++slot) {
+                int idx = start + slot;
+                const auto& e = entries[static_cast<size_t>(idx)];
+                std::string label = (e.isDir ? "[D] " : "[F] ") + e.name;
+                DrawRow(fb, slot, label, SystemToolsModel::FormatSizeKB(e.sizeKB), idx == cursor, e.isDir ? kAccentColor : kTextSecondary);
+            }
+        }
+    } else if (vm.GetScreen() == ScreenId::Hardware) {
+        const auto& st = vm.GetSystemStatus();
+        std::ostringstream info;
+        info << "CPU " << static_cast<int>(st.cpuTempC) << "C  RAM " << st.memUsedMB << "/" << st.memTotalMB << "MB";
+        DrawRow(fb, 0, info.str(), vm.GetKernelVersion().substr(0, 12), false, kTextSecondary);
+        DrawRow(fb, 1, zh ? "46 键键盘测试" : "46-Key Tester", "test", cursor == 0, kAccentColor);
+        DrawRow(fb, 2, zh ? "屏幕坏点/色彩测试" : "Screen Color Test", "RGB", cursor == 1, kAccentColor);
+        DrawRow(fb, 3, zh ? "运行时间" : "Uptime", st.FormatUptime(), false, kSuccessColor);
     } else if (vm.GetScreen() == ScreenId::Startup) {
         const auto& svcs = vm.GetStartupServices();
         const int count = static_cast<int>(svcs.size());
         if (count == 0) {
-            DrawRow(fb, 0, vm.GetLanguage() == Language::ZH ? "无已启用自启项" : "No enabled services", "", false, kTextSecondary);
+            DrawRow(fb, 0, zh ? "无已启用自启项" : "No enabled services", "", false, kTextSecondary);
         } else {
             const int start = (cursor >= kVisibleListRows) ? (cursor - kVisibleListRows + 1) : 0;
             for (int slot = 0; slot < kVisibleListRows && (start + slot) < count; ++slot) {
@@ -533,20 +606,14 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
             }
         }
     } else if (vm.GetScreen() == ScreenId::Backup) {
-        DrawRow(fb, 0, vm.GetLanguage() == Language::ZH ? "导出应用清单" : "Export App List", "TXT", cursor == 0, kAccentColor);
-        DrawRow(fb, 1, vm.GetLanguage() == Language::ZH ? "重新读取备份" : "Reload Backup", std::to_string(vm.GetBackupPackages().size()), cursor == 1, kTextSecondary);
+        DrawRow(fb, 0, zh ? "导出应用清单" : "Export App List", "TXT", cursor == 0, kAccentColor);
+        DrawRow(fb, 1, zh ? "重新读取备份" : "Reload Backup", std::to_string(vm.GetBackupPackages().size()), cursor == 1, kTextSecondary);
         DrawRow(fb, 2, vm.GetBackupNotice(), "", false, kSuccessColor);
     } else if (vm.GetScreen() == ScreenId::Status) {
-        const auto& st = vm.GetSystemStatus();
-        std::ostringstream summary;
-        summary << static_cast<int>(st.cpuTempC) << "C  RAM "
-                << st.memUsedMB << "/" << st.memTotalMB << "MB  Disk "
-                << (st.diskUsedMB / 1024) << "/" << (st.diskTotalMB / 1024) << "G";
-        DrawRow(fb, 0, summary.str(), "", false, kTextSecondary);
-        const bool zh = (vm.GetLanguage() == Language::ZH);
-        DrawRow(fb, 1, zh ? "一键网络校时" : "Sync Time (NTP)", "sync", cursor == 0, kAccentColor);
-        DrawRow(fb, 2, zh ? "安全重启" : "Safe Reboot", "reboot", cursor == 1, kWarningColor);
-        DrawRow(fb, 3, zh ? "安全关机" : "Safe Shutdown", "off", cursor == 2, kDangerColor);
+        DrawRow(fb, 0, zh ? "一键网络校时" : "Sync Time (NTP)", "sync", cursor == 0, kAccentColor);
+        DrawRow(fb, 1, zh ? "一键重启桌面" : "Restart Desktop", "APPLaunch", cursor == 1, kSuccessColor);
+        DrawRow(fb, 2, zh ? "安全重启设备" : "Safe Reboot", "reboot", cursor == 2, kWarningColor);
+        DrawRow(fb, 3, zh ? "安全关机" : "Safe Shutdown", "off", cursor == 3, kDangerColor);
     }
 
     // Hint Bar
@@ -554,18 +621,20 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
     fb.FillRect(0, hintY, fb.Width(), kHintBarHeight, kBarColor);
     std::string hint;
     if (vm.GetModal() == ModalType::Result) {
-        hint = (vm.GetLanguage() == Language::ZH) ? "[Enter/Esc] 关闭   [Tab] 日志" : "[Enter/Esc] Close   [Tab] Log";
+        hint = zh ? "[Enter/Esc] 关闭   [Tab] 日志" : "[Enter/Esc] Close   [Tab] Log";
+    } else if (vm.GetModal() == ModalType::AppInfo) {
+        hint = zh ? "[Enter/Esc] 返回" : "[Enter/Esc] Close";
     } else if (vm.GetModal() == ModalType::Progress) {
         hint = std::string(I18n::Tr(StrKey::HintShowLog)) + "   " + I18n::Tr(StrKey::HintConfirm);
     } else if (vm.GetModal() != ModalType::None) {
         hint = std::string(I18n::Tr(StrKey::HintConfirm)) + "   " + I18n::Tr(StrKey::HintCancel);
     } else if (vm.GetScreen() == ScreenId::Home) {
-        const std::string langHint = (vm.GetLanguage() == Language::ZH) ? "[Tab] EN" : "[Tab] 中文";
+        const std::string langHint = zh ? "[Tab] EN" : "[Tab] 中文";
         hint = std::string(I18n::Tr(StrKey::HintOpen)) + "  " + langHint + "  " + I18n::Tr(StrKey::HintExit);
     } else if (vm.GetScreen() == ScreenId::Apps) {
         hint = std::string(I18n::Tr(StrKey::HintActions)) + "  " + I18n::Tr(StrKey::HintSearch) + "  " + I18n::Tr(StrKey::HintBack);
-    } else if (vm.GetScreen() == ScreenId::Status) {
-        hint = std::string(I18n::Tr(StrKey::HintRefresh)) + "   " + I18n::Tr(StrKey::HintBack);
+    } else if (vm.GetScreen() == ScreenId::Tasks) {
+        hint = zh ? "[Enter] 结束  [Tab] 刷新  [Esc] 返回" : "[Enter] Stop  [Tab] Refresh  [Esc] Back";
     } else {
         hint = std::string(I18n::Tr(StrKey::HintOpen)) + "   " + I18n::Tr(StrKey::HintBack);
     }
@@ -585,10 +654,18 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
             const auto& acts = vm.GetAppActions();
             for (size_t i = 0; i < acts.size() && i < 4; ++i) {
                 bool sel = (static_cast<int>(i) == vm.GetModalCursor());
-                int ry = my + 10 + static_cast<int>(i) * 23;
+                int ry = my + 24 + static_cast<int>(i) * 23;
                 if (sel) fb.FillRect(mx + 6, ry - 14, mw - 12, 21, kRowFocusColor);
                 fb.DrawText(mx + 12, ry, (sel ? "> " : "  ") + acts[i].label, kTextPrimary, mw - 24);
             }
+        } else if (modal == ModalType::AppInfo) {
+            const auto& app = vm.GetSelectedApp();
+            fb.DrawText(mx + 12, my + 22, app.name, kAccentColor, mw - 24);
+            fb.DrawText(mx + 12, my + 44, "Pkg: " + (app.packageName.empty() ? "local" : app.packageName), kTextPrimary, mw - 24);
+            fb.DrawText(mx + 12, my + 64, "Ver: " + (app.version.empty() ? "-" : app.version) +
+                        "  Size: " + (app.installedSizeKB > 0 ? AppManagerModel::FormatSizeKB(app.installedSizeKB) : "-"),
+                        kTextSecondary, mw - 24);
+            fb.DrawText(mx + 12, my + 86, app.execBinary, kTextSecondary, mw - 24);
         } else if (modal == ModalType::Confirm) {
             fb.DrawText(mx + 12, my + 24, vm.GetConfirmTitle(), kWarningColor, mw - 24);
             fb.DrawText(mx + 12, my + 50, vm.GetConfirmMessage(), kTextPrimary, mw - 24);
@@ -597,11 +674,11 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
             int by = my + 74;
             fb.FillRect(mx + 22, by, 96, 24, cancelSel ? kRowFocusColor : kBgColor);
             if (cancelSel) fb.DrawRectBorder(mx + 22, by, 96, 24, kAccentColor);
-            fb.DrawText(mx + 42, by + 17, vm.GetLanguage() == Language::ZH ? "取消" : "Cancel", kTextPrimary);
+            fb.DrawText(mx + 42, by + 17, zh ? "取消" : "Cancel", kTextPrimary);
 
             fb.FillRect(mx + mw - 118, by, 96, 24, !cancelSel ? kDangerColor : kBgColor);
             if (!cancelSel) fb.DrawRectBorder(mx + mw - 118, by, 96, 24, kTextPrimary);
-            fb.DrawText(mx + mw - 92, by + 17, vm.GetLanguage() == Language::ZH ? "确认" : "OK", kTextPrimary);
+            fb.DrawText(mx + mw - 92, by + 17, zh ? "确认" : "OK", kTextPrimary);
         } else {
             const TaskState task = vm.GetTaskSnapshot();
             static const char* kDots[] = {"", ".", "..", "..."};
@@ -622,7 +699,6 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
                 int fillW = (barW * task.progressPercent) / 100;
                 fb.FillRect(mx + 12, my + 34, barW, 12, kBgColor);
                 fb.FillRect(mx + 12, my + 34, fillW, 12, task.finished && !task.success ? kDangerColor : kAccentColor);
-                // Smooth sliding shimmer while running so long apt operations never look frozen
                 if (task.running && barW > 36) {
                     int shimmerW = 28;
                     int shimmerX = (animTick * 18) % (barW - shimmerW);
@@ -633,33 +709,6 @@ void RenderUI(FbCanvas& fb, const MainViewModel& vm, int animTick = 0) {
                     fb.DrawText(mx + 12, my + 90, task.errorHint, kWarningColor, mw - 24);
                 }
             }
-        }
-    }
-
-    // One-time Admin Password Setup Modal (when /etc/sudoers.d/zero-manager is absent)
-    if (g_auth.active) {
-        const bool zh = (vm.GetLanguage() == Language::ZH);
-        const int mw = fb.Width() - 28;
-        const int mh = 112;
-        const int mx = (fb.Width() - mw) / 2;
-        const int my = (fb.Height() - mh) / 2;
-        fb.FillRect(mx, my, mw, mh, kBarColor);
-        fb.DrawRectBorder(mx, my, mw, mh, kAccentColor);
-
-        fb.DrawText(mx + 12, my + 24, zh ? "首次授权 - 请输入设备密码" : "First-Time Admin Password", kWarningColor, mw - 24);
-        fb.DrawText(mx + 12, my + 44, zh ? "仅需一次，之后免密卸载/修复" : "One-time setup for passwordless ops", kTextSecondary, mw - 24);
-
-        // Masked password box
-        fb.FillRect(mx + 12, my + 56, mw - 24, 24, kBgColor);
-        fb.DrawRectBorder(mx + 12, my + 56, mw - 24, 24, g_auth.failed ? kDangerColor : kAccentColor);
-        std::string masked(g_auth.password.size(), '*');
-        masked.push_back('_');
-        fb.DrawText(mx + 18, my + 73, masked, kTextPrimary, mw - 36);
-
-        if (!g_auth.message.empty()) {
-            fb.DrawText(mx + 12, my + 98, g_auth.message, g_auth.failed ? kDangerColor : kSuccessColor, mw - 24);
-        } else {
-            fb.DrawText(mx + 12, my + 98, zh ? "[Enter] 授权   [Esc] 取消" : "[Enter] Authorize  [Esc] Cancel", kAccentColor, mw - 24);
         }
     }
 
@@ -709,7 +758,7 @@ int main() {
             int pr = poll(&pfd, 1, 50);
             if (pr == 0 && vm.GetModal() == ModalType::Progress) {
                 ++idleTicks;
-                if (idleTicks >= 6) { // ~300ms animation tick
+                if (idleTicks >= 6) {
                     idleTicks = 0;
                     ++animTick;
                     g_dirty = true;
@@ -721,54 +770,38 @@ int main() {
                     if (ev.type != EV_KEY) continue;
                     if (ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT) {
                         shiftHeld = (ev.value != 0);
-                        continue;
-                    }
-                    if (ev.value == 0) continue; // Only handle press / repeat
-
-                    if (g_auth.active) {
-                        const bool zh = (vm.GetLanguage() == Language::ZH);
-                        if (ev.code == KEY_ESC) {
-                            std::fill(g_auth.password.begin(), g_auth.password.end(), '\0');
-                            g_auth.password.clear();
-                            g_auth.active = false;
-                            g_auth.failed = false;
-                            g_auth.message.clear();
+                        if (g_hwMode == HwMode::KeyTest && ev.value != 0) {
+                            g_testedKeys.insert(ev.code);
+                            g_lastKeyCode = ev.code;
+                            g_escCountInKeyTest = 0;
                             g_dirty = true;
-                        } else if (ev.code == KEY_BACKSPACE) {
-                            if (!g_auth.password.empty()) g_auth.password.pop_back();
-                            g_auth.failed = false;
-                            g_auth.message.clear();
-                            g_dirty = true;
-                        } else if (ev.code == KEY_ENTER || ev.code == KEY_KPENTER) {
-                            if (InstallSudoersWithPassword(g_auth.password)) {
-                                g_auth.active = false;
-                                g_auth.failed = false;
-                                g_auth.success = true;
-                                g_auth.message.clear();
-                                vm.OnEnter(); // Immediately proceed with the action the user confirmed!
-                            } else {
-                                g_auth.failed = true;
-                                g_auth.message = zh ? "密码不正确，请重试" : "Wrong password, try again";
-                            }
-                            g_dirty = true;
-                        } else {
-                            char ch = KeyCodeToChar(ev.code, shiftHeld);
-                            if (ch != 0 && g_auth.password.size() < 64) {
-                                g_auth.password.push_back(ch);
-                                g_auth.failed = false;
-                                g_auth.message.clear();
-                                g_dirty = true;
-                            }
                         }
                         continue;
                     }
+                    if (ev.value == 0) continue;
 
-                    // If a Confirm dialog is accepted and sudoers isn't set up yet, prompt once!
-                    if (vm.GetModal() == ModalType::Confirm && vm.GetModalCursor() == 1 &&
-                        (ev.code == KEY_ENTER || ev.code == KEY_KPENTER || ev.code == KEY_SPACE) &&
-                        !HasSudoersPolicy() && access("/usr/share/zero-manager/zero-manager.sudoers", R_OK) == 0) {
-                        g_auth = AuthState{};
-                        g_auth.active = true;
+                    // Hardware Interactive Sub-modes
+                    if (vm.GetScreen() == ScreenId::Hardware && g_hwMode == HwMode::KeyTest) {
+                        g_testedKeys.insert(ev.code);
+                        g_lastKeyCode = ev.code;
+                        if (ev.code == KEY_ESC) {
+                            ++g_escCountInKeyTest;
+                            if (g_escCountInKeyTest >= 2) {
+                                g_hwMode = HwMode::Menu;
+                                g_escCountInKeyTest = 0;
+                            }
+                        } else {
+                            g_escCountInKeyTest = 0;
+                        }
+                        g_dirty = true;
+                        continue;
+                    }
+                    if (vm.GetScreen() == ScreenId::Hardware && g_hwMode == HwMode::ScreenTest) {
+                        if (ev.code == KEY_ESC) {
+                            g_hwMode = HwMode::Menu;
+                        } else {
+                            g_screenColorIdx = (g_screenColorIdx + 1) % 5;
+                        }
                         g_dirty = true;
                         continue;
                     }
@@ -784,9 +817,24 @@ int main() {
                         vm.MoveSelection(1);
                     } else if (ev.code == KEY_ENTER || ev.code == KEY_KPENTER ||
                                (!vm.IsSearchActive() && ev.code == KEY_SPACE)) {
-                        // Show immediate loading overlay before opening heavy screens
+                        if (vm.GetScreen() == ScreenId::Hardware && vm.GetModal() == ModalType::None) {
+                            if (vm.GetCursor() == 0) {
+                                g_hwMode = HwMode::KeyTest;
+                                g_testedKeys.clear();
+                                g_lastKeyCode = 0;
+                                g_escCountInKeyTest = 0;
+                                g_dirty = true;
+                                continue;
+                            }
+                            if (vm.GetCursor() == 1) {
+                                g_hwMode = HwMode::ScreenTest;
+                                g_screenColorIdx = 0;
+                                g_dirty = true;
+                                continue;
+                            }
+                        }
                         if (vm.GetScreen() == ScreenId::Home && vm.GetModal() == ModalType::None &&
-                            vm.GetCursor() <= 5) {
+                            vm.GetCursor() <= 6) {
                             RenderLoadingOverlay(fb, vm.GetLanguage());
                         }
                         vm.OnEnter();
