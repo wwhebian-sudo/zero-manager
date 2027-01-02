@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(zero-manager VERSION 1.0.0 LANGUAGES CXX)
+project(zero-manager VERSION 1.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,6 +20,7 @@ add_library(zero_manager_core STATIC
     src/model/NetworkRescueModel.cpp
     src/model/BackupModel.cpp
     src/model/StartupServiceModel.cpp
+    src/model/SystemToolsModel.cpp
     src/viewmodel/MainViewModel.cpp
 )
 
