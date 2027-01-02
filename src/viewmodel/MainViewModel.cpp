@@ -15,17 +15,27 @@ std::string ToLower(std::string s) {
     return s;
 }
 
-constexpr int kHomeMenuCount = 9;    // Health, Apps, Fix, Network, Storage, Startup, Backup, Status, Lang
-constexpr int kFixMenuCount = 5;     // Repair dpkg, Broken Pkgs, Orphan Icons, Leftover Cfg, Reload Home
-constexpr int kStorageMenuCount = 3; // APT Cache, Unused Deps, Temp/Logs
+constexpr int kHomeMenuCount = 12;   // Health, Tasks, Apps, Fix, Network, Storage, DiskAnalyzer, Hardware, Startup, Backup, Status, Lang
+constexpr int kFixMenuCount = 5;     // Repair dpkg, Broken Pkgs (info), Orphan Icons (info), Leftover Cfg (info), Reload Home
+constexpr int kStorageMenuCount = 3; // APT Cache, Disk Analyzer, TF Card Speed Test
+constexpr int kHardwareMenuCount = 2;// 46-Key Tester, Screen Dead-Pixel Test
 constexpr int kBackupMenuCount = 2;  // Export backup, Reload backup preview
+constexpr int kStatusMenuCount = 4;  // Sync Time, Restart APPLaunch, Safe Reboot, Safe Shutdown
 
-std::string DefaultBackupPath() {
+std::string ConfigDir() {
     const char* home = std::getenv("HOME");
     if (home && home[0] != '\0') {
-        return std::string(home) + "/.config/zero-manager/apps-backup.txt";
+        return std::string(home) + "/.config/zero-manager";
     }
-    return "apps-backup.txt";
+    return ".";
+}
+
+std::string DefaultBackupPath() {
+    return ConfigDir() + "/apps-backup.txt";
+}
+
+std::string DefaultFavoritesPath() {
+    return ConfigDir() + "/favorites.txt";
 }
 
 } // namespace
@@ -34,12 +44,19 @@ MainViewModel::MainViewModel(AppManagerModel& appModel, const ShellRunner* shell
     : appModel_(appModel),
       shellRunner_(shellRunner ? *shellRunner : fallbackRunner_),
       networkModel_(shellRunner_),
-      startupModel_(shellRunner_) {}
+      startupModel_(shellRunner_),
+      toolsModel_(shellRunner_),
+      favorites_(SystemToolsModel::LoadFavorites(DefaultFavoritesPath())),
+      kernelVersion_(SystemToolsModel::ReadKernelVersion()) {}
 
 void MainViewModel::Notify() {
     if (onChange_) {
         onChange_();
     }
+}
+
+std::string MainViewModel::AppFavoriteKey(const ManagedApp& app) const {
+    return app.desktopPath.empty() ? app.name : app.desktopPath;
 }
 
 TaskState MainViewModel::GetTaskSnapshot() const {
@@ -59,6 +76,9 @@ void MainViewModel::OpenScreen(ScreenId screen) {
         case ScreenId::Health:
             RefreshHealth();
             break;
+        case ScreenId::Tasks:
+            RefreshTasks();
+            break;
         case ScreenId::Apps:
             RefreshApps();
             break;
@@ -70,6 +90,12 @@ void MainViewModel::OpenScreen(ScreenId screen) {
             break;
         case ScreenId::Storage:
             RefreshStorageData();
+            break;
+        case ScreenId::DiskAnalyzer:
+            RefreshDiskAnalyzer();
+            break;
+        case ScreenId::Hardware:
+            RefreshHardware();
             break;
         case ScreenId::Startup:
             RefreshStartupServices();
@@ -103,6 +129,11 @@ void MainViewModel::RefreshHealth() {
     );
 }
 
+void MainViewModel::RefreshTasks() {
+    systemStatus_ = SystemInfoModel::ReadCurrent();
+    processes_ = toolsModel_.ListTopProcesses(20);
+}
+
 void MainViewModel::RefreshApps() {
     allApps_ = appModel_.ScanApps();
     orphanIcons_ = appModel_.QueryOrphanIcons(allApps_);
@@ -123,6 +154,15 @@ void MainViewModel::RefreshNetwork() {
 void MainViewModel::RefreshStorageData() {
     systemStatus_ = SystemInfoModel::ReadCurrent();
     aptCacheBytes_ = appModel_.GetAptCacheSizeBytes();
+}
+
+void MainViewModel::RefreshDiskAnalyzer() {
+    diskEntries_ = toolsModel_.ScanDefaultPaths(20);
+}
+
+void MainViewModel::RefreshHardware() {
+    systemStatus_ = SystemInfoModel::ReadCurrent();
+    kernelVersion_ = SystemToolsModel::ReadKernelVersion();
 }
 
 void MainViewModel::RefreshStartupServices() {
@@ -159,14 +199,31 @@ void MainViewModel::ApplyAppFilter() {
             filteredApps_.push_back(app);
         }
     }
+    // Sort favorites to top, keeping alphabetical order within each group
+    std::stable_sort(filteredApps_.begin(), filteredApps_.end(), [this](const ManagedApp& a, const ManagedApp& b) {
+        bool fa = favorites_.count(AppFavoriteKey(a)) > 0;
+        bool fb = favorites_.count(AppFavoriteKey(b)) > 0;
+        if (fa != fb) return fa > fb;
+        return ToLower(a.name) < ToLower(b.name);
+    });
     if (cursor_ >= static_cast<int>(filteredApps_.size())) {
         cursor_ = filteredApps_.empty() ? 0 : static_cast<int>(filteredApps_.size()) - 1;
     }
 }
 
 void MainViewModel::BuildAppActions(const ManagedApp& app) {
+    const bool zh = (I18n::GetLanguage() == Language::ZH);
     appActions_.clear();
+    if (!app.execBinary.empty()) {
+        appActions_.push_back({AppActionItem::Kind::Launch, zh ? "立即启动" : "Launch Now", true});
+    }
     appActions_.push_back({AppActionItem::Kind::Info, I18n::Tr(StrKey::ActionInfo), true});
+    const bool isFav = favorites_.count(AppFavoriteKey(app)) > 0;
+    appActions_.push_back({
+        AppActionItem::Kind::ToggleFavorite,
+        isFav ? (zh ? "取消置顶收藏" : "Unpin Favorite") : (zh ? "置顶收藏 ★" : "Pin Favorite ★"),
+        true
+    });
     if (app.canHide()) {
         appActions_.push_back({
             AppActionItem::Kind::ToggleHide,
@@ -174,37 +231,22 @@ void MainViewModel::BuildAppActions(const ManagedApp& app) {
             true
         });
     }
-    if (app.canUninstall()) {
-        appActions_.push_back({AppActionItem::Kind::Uninstall, I18n::Tr(StrKey::ActionUninstall), true});
-        appActions_.push_back({AppActionItem::Kind::Purge, I18n::Tr(StrKey::ActionPurge), true});
-    } else if (!app.protectedPkg && !app.desktopPath.empty()) {
-        appActions_.push_back({
-            AppActionItem::Kind::RemoveShortcut,
-            I18n::GetLanguage() == Language::ZH ? "移除图标 (保留文件)" : "Remove Shortcut",
-            true
-        });
-        const std::string localDir = AppManagerModel::ExtractSafeLocalAppDir(app.execBinary);
-        if (!localDir.empty()) {
-            appActions_.push_back({
-                AppActionItem::Kind::DeleteLocalApp,
-                I18n::GetLanguage() == Language::ZH ? "彻底删除文件夹" : "Delete App Folder",
-                true
-            });
-        }
-    }
 }
 
 int MainViewModel::GetCurrentListSize() const {
     switch (screen_) {
         case ScreenId::Home: return kHomeMenuCount;
         case ScreenId::Health: return static_cast<int>(healthReport_.issues.size());
+        case ScreenId::Tasks: return static_cast<int>(processes_.size());
         case ScreenId::Apps: return static_cast<int>(filteredApps_.size());
         case ScreenId::Fix: return kFixMenuCount;
         case ScreenId::Network: return static_cast<int>(networkReport_.steps.size());
         case ScreenId::Storage: return kStorageMenuCount;
+        case ScreenId::DiskAnalyzer: return static_cast<int>(diskEntries_.size());
+        case ScreenId::Hardware: return kHardwareMenuCount;
         case ScreenId::Startup: return static_cast<int>(startupServices_.size());
         case ScreenId::Backup: return kBackupMenuCount;
-        case ScreenId::Status: return 3; // Sync Time, Safe Reboot, Safe Shutdown
+        case ScreenId::Status: return kStatusMenuCount;
     }
     return 0;
 }
@@ -244,51 +286,45 @@ void MainViewModel::StartConfirm(ConfirmAction action, const std::string& title,
 void MainViewModel::ExecuteConfirmedAction() {
     const ConfirmAction action = pendingAction_;
     const std::string pkg = pendingTargetPkg_;
-    const std::string desktop = pendingTargetDesktop_;
+    const int targetPid = pendingTargetPid_;
     pendingAction_ = ConfirmAction::None;
 
     switch (action) {
-        case ConfirmAction::UninstallApp:
-            lastRemovedPkg_ = pkg;
-            lastActionWasAppRemoval_ = true;
-            RunTaskSyncOrAsync(I18n::Tr(StrKey::ActionUninstall), [this, pkg](OutputLineCallback cb) {
-                return appModel_.UninstallPackage(pkg, std::move(cb));
-            });
+        case ConfirmAction::KillProcess:
+            RunTaskSyncOrAsync(I18n::GetLanguage() == Language::ZH ? "结束进程" : "Stop Process",
+                [this, targetPid, pkg](OutputLineCallback cb) {
+                    CommandResult cmd = toolsModel_.KillProcess(targetPid, pkg, std::move(cb));
+                    ActionResult out;
+                    out.success = cmd.ok();
+                    out.rawOutput = cmd.output;
+                    if (!out.success) out.friendlyError = ErrorTranslator::Translate(cmd.output);
+                    return out;
+                });
             break;
-        case ConfirmAction::PurgeApp:
-            lastRemovedPkg_ = pkg;
-            lastActionWasAppRemoval_ = true;
-            RunTaskSyncOrAsync(I18n::Tr(StrKey::ActionPurge), [this, pkg, desktop](OutputLineCallback cb) {
-                return appModel_.PurgePackage(pkg, desktop, std::move(cb));
-            });
+        case ConfirmAction::DropCaches:
+            RunTaskSyncOrAsync(I18n::GetLanguage() == Language::ZH ? "同步缓存" : "Sync Buffers",
+                [this](OutputLineCallback cb) {
+                    CommandResult cmd = toolsModel_.DropCaches(std::move(cb));
+                    ActionResult out;
+                    out.success = cmd.ok();
+                    out.rawOutput = cmd.output;
+                    if (!out.success) out.friendlyError = ErrorTranslator::Translate(cmd.output);
+                    return out;
+                });
             break;
-        case ConfirmAction::ForcePurgeBroken:
-            lastRemovedPkg_ = pkg;
-            lastActionWasAppRemoval_ = true;
-            RunTaskSyncOrAsync(I18n::Tr(StrKey::FixBrokenPkgs), [this, pkg, desktop](OutputLineCallback cb) {
-                return appModel_.ForcePurgeBrokenPackage(pkg, desktop, std::move(cb));
-            });
+        case ConfirmAction::RunDiskBenchmark:
+            RunTaskSyncOrAsync(I18n::GetLanguage() == Language::ZH ? "TF 卡测速" : "TF Speed Test",
+                [this](OutputLineCallback cb) {
+                    if (cb) cb("Benchmarking 8 MB write & read...");
+                    lastBenchmark_ = SystemToolsModel::RunDiskSpeedTest("", 8);
+                    ActionResult out;
+                    out.success = lastBenchmark_.success;
+                    out.rawOutput = lastBenchmark_.message;
+                    if (cb) cb(lastBenchmark_.message);
+                    if (!out.success) out.friendlyError = ErrorTranslator::Translate(lastBenchmark_.message);
+                    return out;
+                });
             break;
-        case ConfirmAction::RemoveOrphanIcon:
-            appModel_.RemoveOrphanIcon(desktop);
-            modal_ = ModalType::None;
-            RefreshFixData();
-            Notify();
-            break;
-        case ConfirmAction::DeleteLocalApp:
-            appModel_.DeleteLocalApp(pkg, desktop);
-            modal_ = ModalType::None;
-            RefreshApps();
-            Notify();
-            break;
-        case ConfirmAction::PurgeLeftoverConfigs: {
-            std::vector<std::string> names;
-            for (const auto& p : leftoverConfigs_) names.push_back(p.name);
-            RunTaskSyncOrAsync(I18n::Tr(StrKey::MenuFix), [this, names](OutputLineCallback cb) {
-                return appModel_.PurgeLeftoverConfigs(names, std::move(cb));
-            });
-            break;
-        }
         case ConfirmAction::ToggleStartupService: {
             const bool en = pendingServiceEnable_;
             const bool usr = pendingServiceUserUnit_;
@@ -342,11 +378,6 @@ void MainViewModel::ExecuteConfirmedAction() {
                 return appModel_.CleanAptCache(std::move(cb));
             });
             break;
-        case ConfirmAction::AutoremoveUnused:
-            RunTaskSyncOrAsync(I18n::Tr(StrKey::StorageUnusedDeps), [this](OutputLineCallback cb) {
-                return appModel_.AutoremoveUnused(std::move(cb));
-            });
-            break;
         case ConfirmAction::RestartLauncher:
             RunTaskSyncOrAsync(I18n::Tr(StrKey::FixReloadHome), [this](OutputLineCallback cb) {
                 return appModel_.RestartLauncher(std::move(cb));
@@ -382,25 +413,8 @@ void MainViewModel::RunTaskSyncOrAsync(
             }
             task_.logLines.push_back(line);
             task_.statusLine = line;
-            std::string lower = ToLower(line);
-            if (lower.find("reading package lists") != std::string::npos) {
-                task_.progressPercent = std::max(task_.progressPercent, 20);
-            } else if (lower.find("building dependency tree") != std::string::npos) {
-                task_.progressPercent = std::max(task_.progressPercent, 32);
-            } else if (lower.find("reading state information") != std::string::npos) {
-                task_.progressPercent = std::max(task_.progressPercent, 40);
-            } else if (lower.find("will be removed") != std::string::npos) {
-                task_.progressPercent = std::max(task_.progressPercent, 48);
-            } else if (lower.find("removing ") != std::string::npos) {
-                task_.progressPercent = std::max(task_.progressPercent, 58);
-            } else if (lower.find("purging configuration") != std::string::npos) {
-                task_.progressPercent = std::max(task_.progressPercent, 74);
-            } else if (lower.find("processing triggers") != std::string::npos) {
-                task_.progressPercent = std::max(task_.progressPercent, 88);
-            } else if (lower.find("0 to remove") != std::string::npos) {
-                task_.progressPercent = std::max(task_.progressPercent, 95);
-            } else if (task_.progressPercent < 92) {
-                task_.progressPercent += 2;
+            if (task_.progressPercent < 92) {
+                task_.progressPercent += 4;
             }
         };
 
@@ -416,7 +430,7 @@ void MainViewModel::RunTaskSyncOrAsync(
                 task_.statusLine = res.friendlyError.title + ": " + res.friendlyError.message;
                 task_.errorHint = res.friendlyError.hint;
             } else {
-                task_.statusLine = "Done";
+                task_.statusLine = res.rawOutput.empty() ? "Done" : res.rawOutput;
                 task_.errorHint.clear();
             }
         }
@@ -429,25 +443,23 @@ void MainViewModel::OnEnter() {
     if (modal_ == ModalType::Progress) {
         return;
     }
+    if (modal_ == ModalType::AppInfo) {
+        modal_ = ModalType::None;
+        Notify();
+        return;
+    }
     if (modal_ == ModalType::Result) {
         const bool ok = GetTaskSnapshot().success;
         modal_ = ModalType::None;
-        if (ok && lastActionWasAppRemoval_ && !lastRemovedPkg_.empty()) {
-            // Instant in-memory removal (<0.1ms) instead of blocking 3s on full dpkg rescan!
-            allApps_.erase(
-                std::remove_if(allApps_.begin(), allApps_.end(), [&](const ManagedApp& a) {
-                    return a.packageName == lastRemovedPkg_;
-                }),
-                allApps_.end()
-            );
-            ApplyAppFilter();
+        if (screen_ == ScreenId::Tasks) {
+            RefreshTasks();
         } else if (screen_ == ScreenId::Storage) {
             RefreshStorageData();
         } else if (screen_ == ScreenId::Fix && ok) {
             RefreshFixData();
+        } else if (screen_ == ScreenId::Startup && ok) {
+            RefreshStartupServices();
         }
-        lastActionWasAppRemoval_ = false;
-        lastRemovedPkg_.clear();
         Notify();
         return;
     }
@@ -463,38 +475,31 @@ void MainViewModel::OnEnter() {
     if (modal_ == ModalType::AppActions) {
         if (modalCursor_ < 0 || modalCursor_ >= static_cast<int>(appActions_.size())) return;
         const auto act = appActions_[static_cast<size_t>(modalCursor_)].kind;
-        pendingTargetPkg_ = selectedApp_.packageName;
-        pendingTargetDesktop_ = selectedApp_.desktopPath;
 
-        if (act == AppActionItem::Kind::ToggleHide) {
+        if (act == AppActionItem::Kind::Launch) {
+            const std::string bin = selectedApp_.execBinary;
+            modal_ = ModalType::None;
+            if (!bin.empty()) {
+                // Launch detached in background
+                shellRunner_.Run({"sh", "-c", "nohup \"" + bin + "\" >/dev/null 2>&1 &"});
+            }
+            Notify();
+        } else if (act == AppActionItem::Kind::Info) {
+            modal_ = ModalType::AppInfo;
+            Notify();
+        } else if (act == AppActionItem::Kind::ToggleFavorite) {
+            const std::string key = AppFavoriteKey(selectedApp_);
+            if (favorites_.count(key) > 0) favorites_.erase(key);
+            else favorites_.insert(key);
+            SystemToolsModel::SaveFavorites(DefaultFavoritesPath(), favorites_);
+            modal_ = ModalType::None;
+            ApplyAppFilter();
+            Notify();
+        } else if (act == AppActionItem::Kind::ToggleHide) {
             appModel_.SetAppHidden(selectedApp_.desktopPath, !selectedApp_.hidden);
             modal_ = ModalType::None;
             RefreshApps();
             Notify();
-        } else if (act == AppActionItem::Kind::Uninstall) {
-            StartConfirm(ConfirmAction::UninstallApp, I18n::Tr(StrKey::ActionUninstall), selectedApp_.name);
-        } else if (act == AppActionItem::Kind::Purge) {
-            StartConfirm(ConfirmAction::PurgeApp, I18n::Tr(StrKey::ActionPurge), selectedApp_.name);
-        } else if (act == AppActionItem::Kind::RemoveShortcut) {
-            StartConfirm(
-                ConfirmAction::RemoveOrphanIcon,
-                I18n::GetLanguage() == Language::ZH ? "移除桌面图标?" : "Remove shortcut?",
-                selectedApp_.name
-            );
-        } else if (act == AppActionItem::Kind::DeleteLocalApp) {
-            const std::string localDir = AppManagerModel::ExtractSafeLocalAppDir(selectedApp_.execBinary);
-            if (!localDir.empty()) {
-                pendingTargetPkg_ = localDir;
-                pendingTargetDesktop_ = selectedApp_.desktopPath;
-                StartConfirm(
-                    ConfirmAction::DeleteLocalApp,
-                    I18n::GetLanguage() == Language::ZH ? "彻底删除文件夹与图标?" : "Delete folder & icon?",
-                    localDir
-                );
-            } else {
-                modal_ = ModalType::None;
-                Notify();
-            }
         } else {
             modal_ = ModalType::None;
             Notify();
@@ -502,18 +507,23 @@ void MainViewModel::OnEnter() {
         return;
     }
 
+    const bool zh = (I18n::GetLanguage() == Language::ZH);
+
     // Screen-level Enter
     if (screen_ == ScreenId::Home) {
         switch (cursor_) {
             case 0: OpenScreen(ScreenId::Health); break;
-            case 1: OpenScreen(ScreenId::Apps); break;
-            case 2: OpenScreen(ScreenId::Fix); break;
-            case 3: OpenScreen(ScreenId::Network); break;
-            case 4: OpenScreen(ScreenId::Storage); break;
-            case 5: OpenScreen(ScreenId::Startup); break;
-            case 6: OpenScreen(ScreenId::Backup); break;
-            case 7: OpenScreen(ScreenId::Status); break;
-            case 8: ToggleLanguage(); break;
+            case 1: OpenScreen(ScreenId::Tasks); break;
+            case 2: OpenScreen(ScreenId::Apps); break;
+            case 3: OpenScreen(ScreenId::Fix); break;
+            case 4: OpenScreen(ScreenId::Network); break;
+            case 5: OpenScreen(ScreenId::Storage); break;
+            case 6: OpenScreen(ScreenId::DiskAnalyzer); break;
+            case 7: OpenScreen(ScreenId::Hardware); break;
+            case 8: OpenScreen(ScreenId::Startup); break;
+            case 9: OpenScreen(ScreenId::Backup); break;
+            case 10: OpenScreen(ScreenId::Status); break;
+            case 11: ToggleLanguage(); break;
             default: break;
         }
     } else if (screen_ == ScreenId::Health) {
@@ -527,10 +537,26 @@ void MainViewModel::OnEnter() {
                        kind == HealthIssueKind::LowDiskSpace) {
                 OpenScreen(ScreenId::Storage);
             } else if (kind == HealthIssueKind::HighMemoryUsage) {
-                OpenScreen(ScreenId::Startup);
+                OpenScreen(ScreenId::Tasks);
             }
         } else {
             RefreshHealth();
+            Notify();
+        }
+    } else if (screen_ == ScreenId::Tasks) {
+        if (cursor_ >= 0 && cursor_ < static_cast<int>(processes_.size())) {
+            const auto& p = processes_[static_cast<size_t>(cursor_)];
+            if (!p.protectedProc) {
+                pendingTargetPid_ = p.pid;
+                pendingTargetPkg_ = p.name;
+                StartConfirm(
+                    ConfirmAction::KillProcess,
+                    zh ? "结束该进程?" : "Stop process?",
+                    p.name + " (PID " + std::to_string(p.pid) + ")"
+                );
+            }
+        } else {
+            RefreshTasks();
             Notify();
         }
     } else if (screen_ == ScreenId::Apps) {
@@ -544,28 +570,16 @@ void MainViewModel::OnEnter() {
     } else if (screen_ == ScreenId::Fix) {
         if (cursor_ == 0) {
             StartConfirm(ConfirmAction::RepairDpkg, I18n::Tr(StrKey::FixRepairDpkg), "dpkg --configure -a && apt -f install");
-        } else if (cursor_ == 1 && !brokenPackages_.empty()) {
-            pendingTargetPkg_ = brokenPackages_.front().name;
-            pendingTargetDesktop_.clear();
-            StartConfirm(ConfirmAction::ForcePurgeBroken, I18n::Tr(StrKey::FixBrokenPkgs), pendingTargetPkg_);
-        } else if (cursor_ == 2 && !orphanIcons_.empty()) {
-            pendingTargetDesktop_ = orphanIcons_.front().desktopPath;
-            StartConfirm(ConfirmAction::RemoveOrphanIcon, I18n::Tr(StrKey::FixOrphanIcons), orphanIcons_.front().name);
-        } else if (cursor_ == 3 && !leftoverConfigs_.empty()) {
-            StartConfirm(
-                ConfirmAction::PurgeLeftoverConfigs,
-                I18n::GetLanguage() == Language::ZH ? "清理残留配置" : "Purge Leftover Cfg",
-                std::to_string(leftoverConfigs_.size()) + (I18n::GetLanguage() == Language::ZH ? " 个包" : " pkg(s)")
-            );
         } else if (cursor_ == 4) {
             StartConfirm(ConfirmAction::RestartLauncher, I18n::Tr(StrKey::FixReloadHome), "APPLaunch");
         }
+        // Items 1/2/3 are read-only diagnostic counts in the store-compliant edition
     } else if (screen_ == ScreenId::Network) {
         if (!networkReport_.allPassed) {
             StartConfirm(
                 ConfirmAction::ReconnectWifi,
                 I18n::Tr(StrKey::MenuNetwork),
-                I18n::GetLanguage() == Language::ZH ? "重新扫描 Wi-Fi?" : "Rescan Wi-Fi?"
+                zh ? "重新扫描 Wi-Fi?" : "Rescan Wi-Fi?"
             );
         } else {
             RefreshNetwork();
@@ -575,8 +589,17 @@ void MainViewModel::OnEnter() {
         if (cursor_ == 0) {
             StartConfirm(ConfirmAction::CleanAptCache, I18n::Tr(StrKey::StorageAptCache), "apt-get clean");
         } else if (cursor_ == 1) {
-            StartConfirm(ConfirmAction::AutoremoveUnused, I18n::Tr(StrKey::StorageUnusedDeps), "apt-get autoremove");
+            OpenScreen(ScreenId::DiskAnalyzer);
+        } else if (cursor_ == 2) {
+            StartConfirm(
+                ConfirmAction::RunDiskBenchmark,
+                zh ? "TF 卡测速 (8MB)?" : "TF Speed Test (8MB)?",
+                zh ? "写入临时文件测试后自动删除" : "Writes temp file & deletes it"
+            );
         }
+    } else if (screen_ == ScreenId::DiskAnalyzer) {
+        RefreshDiskAnalyzer();
+        Notify();
     } else if (screen_ == ScreenId::Startup) {
         if (cursor_ >= 0 && cursor_ < static_cast<int>(startupServices_.size())) {
             const auto& svc = startupServices_[static_cast<size_t>(cursor_)];
@@ -586,7 +609,7 @@ void MainViewModel::OnEnter() {
                 pendingServiceUserUnit_ = svc.userUnit;
                 StartConfirm(
                     ConfirmAction::ToggleStartupService,
-                    I18n::GetLanguage() == Language::ZH ? "关闭开机自启?" : "Disable service?",
+                    zh ? "关闭开机自启?" : "Disable service?",
                     svc.unitName
                 );
             }
@@ -597,8 +620,8 @@ void MainViewModel::OnEnter() {
             const bool saved = BackupModel::SaveToFile(DefaultBackupPath(), allApps_);
             backupPackages_ = BackupModel::LoadFromFile(DefaultBackupPath());
             backupNotice_ = saved
-                ? ((I18n::GetLanguage() == Language::ZH ? "已备份 " : "Saved ") + std::to_string(backupPackages_.size()) + (I18n::GetLanguage() == Language::ZH ? " 个应用" : " apps"))
-                : (I18n::GetLanguage() == Language::ZH ? "备份失败" : "Save failed");
+                ? ((zh ? "已备份 " : "Saved ") + std::to_string(backupPackages_.size()) + (zh ? " 个应用" : " apps"))
+                : (zh ? "备份失败" : "Save failed");
             Notify();
         } else {
             backupNotice_.clear();
@@ -609,24 +632,27 @@ void MainViewModel::OnEnter() {
         if (cursor_ == 0) {
             StartConfirm(
                 ConfirmAction::SyncTime,
-                I18n::GetLanguage() == Language::ZH ? "网络校时" : "Sync Time",
+                zh ? "网络校时" : "Sync Time",
                 "systemd-timesyncd"
             );
         } else if (cursor_ == 1) {
             StartConfirm(
-                ConfirmAction::SafeReboot,
-                I18n::GetLanguage() == Language::ZH ? "安全重启?" : "Safe Reboot?",
-                "Cardputer Zero"
+                ConfirmAction::RestartLauncher,
+                zh ? "重启桌面?" : "Restart Desktop?",
+                "APPLaunch"
             );
         } else if (cursor_ == 2) {
             StartConfirm(
-                ConfirmAction::SafeShutdown,
-                I18n::GetLanguage() == Language::ZH ? "安全关机?" : "Safe Shutdown?",
+                ConfirmAction::SafeReboot,
+                zh ? "安全重启?" : "Safe Reboot?",
                 "Cardputer Zero"
             );
-        } else {
-            RefreshStatus();
-            Notify();
+        } else if (cursor_ == 3) {
+            StartConfirm(
+                ConfirmAction::SafeShutdown,
+                zh ? "安全关机?" : "Safe Shutdown?",
+                "Cardputer Zero"
+            );
         }
     }
 }
@@ -642,6 +668,11 @@ void MainViewModel::OnTab() {
         ToggleLanguage();
         return;
     }
+    if (screen_ == ScreenId::Tasks && modal_ == ModalType::None) {
+        RefreshTasks();
+        Notify();
+        return;
+    }
     if (screen_ == ScreenId::Apps && modal_ == ModalType::None) {
         searchActive_ = !searchActive_;
         if (!searchActive_) {
@@ -654,9 +685,9 @@ void MainViewModel::OnTab() {
 
 bool MainViewModel::OnBack() {
     if (modal_ == ModalType::Progress) {
-        return true; // Do not abort running dpkg task accidentally
+        return true;
     }
-    if (modal_ == ModalType::Result) {
+    if (modal_ == ModalType::Result || modal_ == ModalType::AppInfo) {
         OnEnter();
         return true;
     }
