@@ -30,20 +30,26 @@ const char* I18n::Tr(StrKey key, Language lang) {
 
         case StrKey::MenuHealth: return zh ? "一键体检" : "Health";
         case StrKey::MenuHealthDesc: return zh ? "综合打分与问题排查" : "Score & system check";
-        case StrKey::MenuApps: return zh ? "应用管理" : "Apps";
-        case StrKey::MenuAppsDesc: return zh ? "查看、排序与强力卸载" : "Manage, sort & uninstall";
+        case StrKey::MenuTasks: return zh ? "进程与内存" : "Tasks & RAM";
+        case StrKey::MenuTasksDesc: return zh ? "任务管理器与内存急救" : "Top procs & RAM rescue";
+        case StrKey::MenuApps: return zh ? "应用与启动" : "Apps";
+        case StrKey::MenuAppsDesc: return zh ? "快速启动、收藏与隐藏" : "Launch, pin & hide icons";
         case StrKey::MenuFix: return zh ? "一键修复" : "Fix";
-        case StrKey::MenuFixDesc: return zh ? "修复损坏包与残留配置" : "Repair dpkg & leftovers";
-        case StrKey::MenuNetwork: return zh ? "断网急救" : "Network";
-        case StrKey::MenuNetworkDesc: return zh ? "Wi-Fi/IP/DNS 诊断" : "Wi-Fi, IP & DNS check";
-        case StrKey::MenuStorage: return zh ? "空间清理" : "Storage";
-        case StrKey::MenuStorageDesc: return zh ? "清理缓存与无用依赖" : "Clean cache & unused pkgs";
+        case StrKey::MenuFixDesc: return zh ? "修复 dpkg 与刷新桌面" : "Repair dpkg & reload";
+        case StrKey::MenuNetwork: return zh ? "网络诊断" : "Network";
+        case StrKey::MenuNetworkDesc: return zh ? "Wi-Fi/IP/DNS/SSH 检测" : "Wi-Fi, DNS & SSH check";
+        case StrKey::MenuStorage: return zh ? "空间与测速" : "Storage";
+        case StrKey::MenuStorageDesc: return zh ? "缓存清理与 TF 卡测速" : "Cache, disk & TF speed";
+        case StrKey::MenuDiskAnalyzer: return zh ? "大文件分析" : "Disk Analyzer";
+        case StrKey::MenuDiskAnalyzerDesc: return zh ? "按大小浏览空间占用" : "Top files & folders";
+        case StrKey::MenuHardware: return zh ? "硬件与按键" : "Hardware";
+        case StrKey::MenuHardwareDesc: return zh ? "46 键测试与屏幕检测" : "Key test & screen check";
         case StrKey::MenuStartup: return zh ? "开机加速" : "Startup";
         case StrKey::MenuStartupDesc: return zh ? "管理自启后台服务" : "Manage boot services";
         case StrKey::MenuBackup: return zh ? "软件备份" : "Backup";
         case StrKey::MenuBackupDesc: return zh ? "导出/查看应用清单" : "Export / view app list";
         case StrKey::MenuStatus: return zh ? "状态与电源" : "Status & Power";
-        case StrKey::MenuStatusDesc: return zh ? "温度/内存/校时/开关机" : "Temp, RAM, NTP & power";
+        case StrKey::MenuStatusDesc: return zh ? "温度/重启桌面/开关机" : "Temp, reload & power";
         case StrKey::MenuLanguage: return zh ? "语言: 中文" : "Lang: EN";
 
         case StrKey::HintOpen: return zh ? "[Enter] 打开" : "[Enter] Open";
